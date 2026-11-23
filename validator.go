@@ -6,6 +6,7 @@ import (
 	"math/big"
 	"slices"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/santhosh-tekuri/jsonschema/v6/kind"
@@ -896,12 +897,20 @@ func (vd *validator) metaResource(sch *Schema) *resource {
 	if sch != vd.meta {
 		return nil
 	}
-	ptr := ""
-	for _, tok := range vd.instanceLocation() {
-		ptr += "/"
-		ptr += escape(tok)
+	// a document without embedded resources has only the root one, so we
+	// don't build a pointer for every value of a deep document
+	if len(vd.resources) == 1 {
+		if len(vd.vloc) > 0 {
+			return nil
+		}
+		return vd.resources[""]
 	}
-	return vd.resources[jsonPointer(ptr)]
+	var ptr strings.Builder
+	for _, tok := range vd.vloc {
+		ptr.WriteByte('/')
+		ptr.WriteString(escape(tok))
+	}
+	return vd.resources[jsonPointer(ptr.String())]
 }
 
 func (vd *validator) handleMeta() {
