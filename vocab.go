@@ -72,12 +72,24 @@ func (ctx *ValidatorContext) Validate(sch *Schema, v any, vpath []string) error 
 
 // EvaluatedProp marks given property of current object as evaluated.
 func (ctx *ValidatorContext) EvaluatedProp(pname string) {
-	delete(ctx.vd.uneval.props, pname)
+	obj, ok := ctx.vd.v.(map[string]any)
+	if !ok || ctx.vd.ev == nil {
+		return
+	}
+	if _, ok := obj[pname]; ok {
+		ctx.vd.ev.addProp(pname)
+	}
 }
 
 // EvaluatedItem marks items at given index of current array as evaluated.
 func (ctx *ValidatorContext) EvaluatedItem(index int) {
-	delete(ctx.vd.uneval.items, index)
+	arr, ok := ctx.vd.v.([]any)
+	if !ok || ctx.vd.ev == nil {
+		return
+	}
+	if index >= 0 && index < len(arr) {
+		ctx.vd.ev.addItem(index)
+	}
 }
 
 // AddError reports validation-error of given kind.

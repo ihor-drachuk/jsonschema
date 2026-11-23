@@ -22,7 +22,7 @@ func (sch *Schema) validate(v any, regexpEngine RegexpEngine, meta *Schema, reso
 		vloc:         make([]string, 0, 8),
 		sch:          sch,
 		scp:          &scope{sch, "", 0, nil},
-		uneval:       unevalFrom(v, sch, false),
+		ev:           newEvalState(v, sch),
 		errors:       nil,
 		boolResult:   false,
 		regexpEngine: regexpEngine,
@@ -31,7 +31,7 @@ func (sch *Schema) validate(v any, regexpEngine RegexpEngine, meta *Schema, reso
 		assertVocabs: assertVocabs,
 		vocabularies: vocabularies,
 	}
-	if _, err := vd.validate(); err != nil {
+	if err := vd.validate(); err != nil {
 		verr := err.(*ValidationError)
 		var causes []*ValidationError
 		if _, ok := verr.ErrorKind.(*kind.Group); ok {
@@ -55,7 +55,7 @@ type validator struct {
 	vloc         []string
 	sch          *Schema
 	scp          *scope
-	uneval       *uneval
+	ev           *evalState // nil when no unevaluated* keyword needs annotations of v
 	errors       []*ValidationError
 	boolResult   bool // is interested to know valid or not (but not actuall error)
 	regexpEngine RegexpEngine
@@ -67,9 +67,9 @@ type validator struct {
 	vocabularies map[string]*Vocabulary
 }
 
-func (vd *validator) validate() (*uneval, error) {
+func (vd *validator) validate() error {
 	if len(vd.vloc) > 10000 {
-		return nil, vd.error(&kind.DepthLimit{})
+		return vd.error(&kind.DepthLimit{})
 	}
 	s := vd.sch
 	v := vd.v
@@ -77,15 +77,19 @@ func (vd *validator) validate() (*uneval, error) {
 	// boolean --
 	if s.Bool != nil {
 		if *s.Bool {
-			return vd.uneval, nil
+			return nil
 		} else {
-			return nil, vd.error(&kind.FalseSchema{})
+			return vd.error(&kind.FalseSchema{})
 		}
+	}
+
+	if vd.ev != nil {
+		vd.ev.applyStatic(v, s)
 	}
 
 	// check cycle --
 	if scp := vd.scp.checkCycle(); scp != nil {
-		return nil, vd.error(&kind.RefCycle{
+		return vd.error(&kind.RefCycle{
 			URL:              s.Location,
 			KeywordLocation1: vd.scp.kwLoc(),
 			KeywordLocation2: scp.kwLoc(),
@@ -94,14 +98,14 @@ func (vd *validator) validate() (*uneval, error) {
 
 	t := typeOf(v)
 	if t == invalidType {
-		return nil, vd.error(&kind.InvalidJsonValue{Value: v})
+		return vd.error(&kind.InvalidJsonValue{Value: v})
 	}
 
 	// type --
 	if s.Types != nil && !s.Types.IsEmpty() {
 		matched := s.Types.contains(t) || (s.Types.contains(integerType) && t == numberType && isInteger(v))
 		if !matched {
-			return nil, vd.error(&kind.Type{Got: t.String(), Want: s.Types.ToStrings()})
+			return vd.error(&kind.Type{Got: t.String(), Want: s.Types.ToStrings()})
 		}
 	}
 
@@ -109,9 +113,9 @@ func (vd *validator) validate() (*uneval, error) {
 	if s.Const != nil {
 		ok, k := equals(v, *s.Const)
 		if k != nil {
-			return nil, vd.error(k)
+			return vd.error(k)
 		} else if !ok {
-			return nil, vd.error(&kind.Const{Got: v, Want: *s.Const})
+			return vd.error(&kind.Const{Got: v, Want: *s.Const})
 		}
 	}
 
@@ -123,7 +127,7 @@ func (vd *validator) validate() (*uneval, error) {
 			for _, item := range s.Enum.Values {
 				ok, k := equals(v, item)
 				if k != nil {
-					return nil, vd.error(k)
+					return vd.error(k)
 				} else if ok {
 					matched = true
 					break
@@ -131,7 +135,7 @@ func (vd *validator) validate() (*uneval, error) {
 			}
 		}
 		if !matched {
-			return nil, vd.error(&kind.Enum{Got: v, Want: s.Enum.Values})
+			return vd.error(&kind.Enum{Got: v, Want: s.Enum.Values})
 		}
 	}
 
@@ -144,7 +148,7 @@ func (vd *validator) validate() (*uneval, error) {
 			err = s.Format.Validate(v)
 		}
 		if err != nil {
-			return nil, vd.error(&kind.Format{Got: v, Want: s.Format.Name, Err: err})
+			return vd.error(&kind.Format{Got: v, Want: s.Format.Name, Err: err})
 		}
 	}
 
@@ -152,7 +156,7 @@ func (vd *validator) validate() (*uneval, error) {
 	if s.Ref != nil {
 		err := vd.validateRef(s.Ref, "$ref")
 		if s.DraftVersion < 2019 {
-			return vd.uneval, err
+			return err
 		}
 		if err != nil {
 			vd.addErr(err)
@@ -188,13 +192,13 @@ func (vd *validator) validate() (*uneval, error) {
 
 	switch len(vd.errors) {
 	case 0:
-		return vd.uneval, nil
+		return nil
 	case 1:
-		return nil, vd.errors[0]
+		return vd.errors[0]
 	default:
 		verr := vd.error(&kind.Group{})
 		verr.Causes = vd.errors
-		return nil, verr
+		return verr
 	}
 }
 
@@ -273,8 +277,8 @@ func (vd *validator) objValidate(obj map[string]any) {
 			}
 		}
 
-		if evaluated {
-			delete(vd.uneval.props, pname)
+		if evaluated && vd.ev != nil {
+			vd.ev.addProp(pname)
 		}
 	}
 	if len(additionalPros) > 0 {
@@ -409,8 +413,8 @@ func (vd *validator) arrValidate(arr []any) {
 				errors = append(errors, err.(*ValidationError))
 			} else {
 				matched = append(matched, i)
-				if s.DraftVersion >= 2020 {
-					delete(vd.uneval.items, i)
+				if s.DraftVersion >= 2020 && vd.ev != nil {
+					vd.ev.addItem(i)
 				}
 			}
 		}
@@ -605,7 +609,7 @@ func (vd *validator) condValidate() {
 			} else {
 				matched = true
 				// for uneval, all schemas must be evaluated
-				if vd.uneval.isEmpty() {
+				if vd.ev.done(vd.v) {
 					break
 				}
 			}
@@ -655,20 +659,26 @@ func (vd *validator) unevalValidate() {
 
 	// unevaluatedProperties
 	if obj, ok := vd.v.(map[string]any); ok && s.UnevaluatedProperties != nil {
-		for pname := range vd.uneval.props {
-			if pvalue, ok := obj[pname]; ok {
-				vd.addErr(vd.validateVal(s.UnevaluatedProperties, pvalue, pname))
+		if ev := vd.ev; !ev.allProps {
+			for pname, pvalue := range obj {
+				if _, done := ev.props[pname]; !done {
+					vd.addErr(vd.validateVal(s.UnevaluatedProperties, pvalue, pname))
+				}
 			}
+			ev.allProps = true
 		}
-		vd.uneval.props = nil
 	}
 
 	// unevaluatedItems
 	if arr, ok := vd.v.([]any); ok && s.UnevaluatedItems != nil {
-		for i := range vd.uneval.items {
-			vd.addErr(vd.validateVal(s.UnevaluatedItems, arr[i], strconv.Itoa(i)))
+		if ev := vd.ev; !ev.allItems {
+			for i := ev.prefix; i < len(arr); i++ {
+				if _, done := ev.items[i]; !done {
+					vd.addErr(vd.validateVal(s.UnevaluatedItems, arr[i], strconv.Itoa(i)))
+				}
+			}
+			ev.allItems = true
 		}
-		vd.uneval.items = nil
 	}
 }
 
@@ -676,13 +686,11 @@ func (vd *validator) unevalValidate() {
 
 func (vd *validator) validateSelf(sch *Schema, refKw string, boolResult bool) error {
 	scp := vd.scp.child(sch, refKw, vd.scp.vid)
-	uneval := unevalFrom(vd.v, sch, !vd.uneval.isEmpty())
 	subvd := validator{
 		v:            vd.v,
 		vloc:         vd.vloc,
 		sch:          sch,
 		scp:          scp,
-		uneval:       uneval,
 		errors:       nil,
 		boolResult:   vd.boolResult || boolResult,
 		regexpEngine: vd.regexpEngine,
@@ -692,23 +700,37 @@ func (vd *validator) validateSelf(sch *Schema, refKw string, boolResult bool) er
 		vocabularies: vd.vocabularies,
 	}
 	subvd.handleMeta()
-	uneval, err := subvd.validate()
-	if err == nil {
-		vd.uneval.merge(uneval)
+	switch {
+	case needsOwnState(vd.v, subvd.sch):
+		// its unevaluated* keyword sees only the annotations of its own subtree
+		subvd.ev = newEvalState(vd.v, subvd.sch)
+		err := subvd.validate()
+		if err == nil && !vd.ev.done(vd.v) {
+			vd.ev.merge(subvd.ev, vd.v)
+		}
+		return err
+	case !vd.ev.done(vd.v):
+		subvd.ev = vd.ev
+		mark := vd.ev.mark()
+		err := subvd.validate()
+		if err != nil {
+			// annotations of a failed subschema are dropped
+			vd.ev.rollback(mark)
+		}
+		return err
+	default:
+		return subvd.validate()
 	}
-	return err
 }
 
 func (vd *validator) validateVal(sch *Schema, v any, vtok string) error {
 	vloc := append(vd.vloc, vtok)
 	scp := vd.scp.child(sch, "", vd.scp.vid+1)
-	uneval := unevalFrom(v, sch, false)
 	subvd := validator{
 		v:            v,
 		vloc:         vloc,
 		sch:          sch,
 		scp:          scp,
-		uneval:       uneval,
 		errors:       nil,
 		boolResult:   vd.boolResult,
 		regexpEngine: vd.regexpEngine,
@@ -718,20 +740,18 @@ func (vd *validator) validateVal(sch *Schema, v any, vtok string) error {
 		vocabularies: vd.vocabularies,
 	}
 	subvd.handleMeta()
-	_, err := subvd.validate()
-	return err
+	subvd.ev = newEvalState(v, subvd.sch)
+	return subvd.validate()
 }
 
 func (vd *validator) validateValue(sch *Schema, v any, vpath []string) error {
 	vloc := append(vd.vloc, vpath...)
 	scp := vd.scp.child(sch, "", vd.scp.vid+1)
-	uneval := unevalFrom(v, sch, false)
 	subvd := validator{
 		v:            v,
 		vloc:         vloc,
 		sch:          sch,
 		scp:          scp,
-		uneval:       uneval,
 		errors:       nil,
 		boolResult:   vd.boolResult,
 		regexpEngine: vd.regexpEngine,
@@ -741,8 +761,8 @@ func (vd *validator) validateValue(sch *Schema, v any, vpath []string) error {
 		vocabularies: vd.vocabularies,
 	}
 	subvd.handleMeta()
-	_, err := subvd.validate()
-	return err
+	subvd.ev = newEvalState(v, subvd.sch)
+	return subvd.validate()
 }
 
 func (vd *validator) metaResource(sch *Schema) *resource {
@@ -930,47 +950,150 @@ func (sc *scope) kwLoc() string {
 
 // --
 
-type uneval struct {
-	props map[string]struct{}
-	items map[int]struct{}
+// evalState holds the evaluated properties or items of one instance value, as
+// seen by the nearest schema with an unevaluated* keyword. It records only
+// what was evaluated, so its cost follows the annotations, not the size of
+// the value. In-place subschemas share it, and the logs let a failed
+// subschema's additions be undone.
+type evalState struct {
+	props    map[string]struct{}
+	propLog  []string
+	allProps bool
+
+	items    map[int]struct{} // evaluated indexes found by contains
+	itemLog  []int
+	prefix   int // indexes below prefix are evaluated
+	allItems bool
 }
 
-func unevalFrom(v any, sch *Schema, callerNeeds bool) *uneval {
-	uneval := &uneval{}
+type evalMark struct {
+	nProps, nItems, prefix int
+	allProps, allItems     bool
+}
+
+func needsOwnState(v any, sch *Schema) bool {
+	switch v.(type) {
+	case map[string]any:
+		return sch.UnevaluatedProperties != nil
+	case []any:
+		return sch.UnevaluatedItems != nil
+	}
+	return false
+}
+
+// newEvalState returns nil when sch has no unevaluated* keyword for v.
+func newEvalState(v any, sch *Schema) *evalState {
+	if !needsOwnState(v, sch) {
+		return nil
+	}
+	return &evalState{}
+}
+
+// done reports that no subschema can add an annotation: every property of v
+// is evaluated, all items are, a prefix as long as v is, or nothing is
+// tracked. Items found by contains are not counted, so it can be false
+// although every item is evaluated.
+func (e *evalState) done(v any) bool {
+	if e == nil {
+		return true
+	}
 	switch v := v.(type) {
 	case map[string]any:
-		if !sch.allPropsEvaluated && (callerNeeds || sch.UnevaluatedProperties != nil) {
-			uneval.props = map[string]struct{}{}
-			for k := range v {
-				uneval.props[k] = struct{}{}
-			}
+		// props holds only names of v
+		return e.allProps || len(e.props) == len(v)
+	case []any:
+		// items found by contains are not counted, so that done stays O(1)
+		return e.allItems || e.prefix >= len(v)
+	}
+	return true
+}
+
+func (e *evalState) mark() evalMark {
+	return evalMark{len(e.propLog), len(e.itemLog), e.prefix, e.allProps, e.allItems}
+}
+
+func (e *evalState) rollback(m evalMark) {
+	for _, k := range e.propLog[m.nProps:] {
+		delete(e.props, k)
+	}
+	e.propLog = e.propLog[:m.nProps]
+	for _, i := range e.itemLog[m.nItems:] {
+		delete(e.items, i)
+	}
+	e.itemLog = e.itemLog[:m.nItems]
+	e.prefix, e.allProps, e.allItems = m.prefix, m.allProps, m.allItems
+}
+
+func (e *evalState) addProp(k string) {
+	if e.allProps {
+		return
+	}
+	if _, ok := e.props[k]; ok {
+		return
+	}
+	if e.props == nil {
+		e.props = map[string]struct{}{}
+	}
+	e.props[k] = struct{}{}
+	e.propLog = append(e.propLog, k)
+}
+
+func (e *evalState) addItem(i int) {
+	if e.allItems || i < e.prefix {
+		return
+	}
+	if _, ok := e.items[i]; ok {
+		return
+	}
+	if e.items == nil {
+		e.items = map[int]struct{}{}
+	}
+	e.items[i] = struct{}{}
+	e.itemLog = append(e.itemLog, i)
+}
+
+// applyStatic records the annotations that the shape of s gives for v:
+// additionalProperties evaluates all properties, items all items, and
+// prefixItems (or an items array before draft 2020) a prefix.
+func (e *evalState) applyStatic(v any, s *Schema) {
+	switch v.(type) {
+	case map[string]any:
+		if s.allPropsEvaluated {
+			e.allProps = true
 		}
 	case []any:
-		if !sch.allItemsEvaluated && (callerNeeds || sch.UnevaluatedItems != nil) && sch.numItemsEvaluated < len(v) {
-			uneval.items = map[int]struct{}{}
-			for i := sch.numItemsEvaluated; i < len(v); i++ {
-				uneval.items[i] = struct{}{}
-			}
-		}
-	}
-	return uneval
-}
-
-func (ue *uneval) merge(other *uneval) {
-	for k := range ue.props {
-		if _, ok := other.props[k]; !ok {
-			delete(ue.props, k)
-		}
-	}
-	for i := range ue.items {
-		if _, ok := other.items[i]; !ok {
-			delete(ue.items, i)
+		if s.allItemsEvaluated {
+			e.allItems = true
+		} else if s.numItemsEvaluated > e.prefix {
+			e.prefix = s.numItemsEvaluated
 		}
 	}
 }
 
-func (ue *uneval) isEmpty() bool {
-	return len(ue.props) == 0 && len(ue.items) == 0
+// merge adds the annotations of a successful subschema that had its own state.
+func (e *evalState) merge(o *evalState, v any) {
+	if o == nil {
+		return
+	}
+	switch v.(type) {
+	case map[string]any:
+		if o.allProps {
+			e.allProps = true
+			return
+		}
+		for _, k := range o.propLog {
+			e.addProp(k)
+		}
+	case []any:
+		if o.allItems {
+			e.allItems = true
+			return
+		}
+		e.prefix = max(e.prefix, o.prefix)
+		for _, i := range o.itemLog {
+			e.addItem(i)
+		}
+	}
 }
 
 // --
