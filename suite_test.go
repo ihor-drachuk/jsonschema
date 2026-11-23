@@ -68,6 +68,16 @@ func testFile(t *testing.T, suite, fpath string, draft *jsonschema.Draft) {
 		if err != nil {
 			t.Fatalf("schema compilation failed: %v", err)
 		}
+		// not-not runs the schema in boolean mode, where keyword checks build
+		// no errors
+		boolURL := "http://testsuites.com/bool.json"
+		if err := c.AddResource(boolURL, map[string]any{"not": map[string]any{"not": map[string]any{"$ref": url}}}); err != nil {
+			t.Fatalf("add resource failed: %v", err)
+		}
+		boolSch, err := c.Compile(boolURL)
+		if err != nil {
+			t.Fatalf("schema compilation failed: %v", err)
+		}
 		for _, test := range group.Tests {
 			t.Logf("    %s", test.Description)
 			err := sch.Validate(test.Data)
@@ -98,6 +108,9 @@ func testFile(t *testing.T, suite, fpath string, draft *jsonschema.Draft) {
 				data, _ := json.Marshal(test.Data)
 				t.Log("data:", string(data))
 				t.FailNow()
+			}
+			if got := boolSch.Validate(test.Data) == nil; got != test.Valid {
+				t.Fatalf("        boolean mode: valid: got %v, want %v", got, test.Valid)
 			}
 			if err != nil && !test.Valid && len(test.Errors) > 0 {
 				got := fmt.Sprintf("%#v", err)
@@ -140,11 +153,11 @@ func testDir(t *testing.T, suite, dpath string, draft *jsonschema.Draft) {
 }
 
 func testSuite(t *testing.T, suite string) {
-	if _, err := os.Stat(suite); err != nil {
-		if os.IsNotExist(err) {
-			return
+	if _, err := os.Stat(path.Join(suite, "tests")); err != nil {
+		if os.IsNotExist(err) && testing.Short() {
+			t.Skipf("%s is missing", suite)
 		}
-		t.Fatal(err)
+		t.Fatalf("%v; run git submodule update --init", err)
 	}
 	testDir(t, suite, "draft4", jsonschema.Draft4)
 	testDir(t, suite, "draft6", jsonschema.Draft6)
