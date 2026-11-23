@@ -175,7 +175,7 @@ func (vd *validator) validate() error {
 		vd.numValidate(v)
 	}
 
-	if len(vd.errors) == 0 || !vd.boolResult {
+	if !vd.stop() {
 		if s.DraftVersion >= 2019 {
 			vd.validateRefs()
 		}
@@ -185,7 +185,7 @@ func (vd *validator) validate() error {
 			ext.Validate(&ValidatorContext{vd}, v)
 		}
 
-		if s.DraftVersion >= 2019 {
+		if s.DraftVersion >= 2019 && !vd.stop() {
 			vd.unevalValidate()
 		}
 	}
@@ -226,12 +226,15 @@ func (vd *validator) objValidate(obj map[string]any) {
 		}
 	}
 
-	if vd.boolResult && len(vd.errors) > 0 {
+	if vd.stop() {
 		return
 	}
 
 	// dependencies --
 	for pname, dep := range s.Dependencies {
+		if vd.stop() {
+			return
+		}
 		if _, ok := obj[pname]; ok {
 			switch dep := dep.(type) {
 			case []string:
@@ -246,7 +249,7 @@ func (vd *validator) objValidate(obj map[string]any) {
 
 	var additionalPros []string
 	for pname, pvalue := range obj {
-		if vd.boolResult && len(vd.errors) > 0 {
+		if vd.stop() {
 			return
 		}
 		evaluated := false
@@ -254,14 +257,14 @@ func (vd *validator) objValidate(obj map[string]any) {
 		// properties --
 		if sch, ok := s.Properties[pname]; ok {
 			evaluated = true
-			vd.addErr(vd.validateVal(sch, pvalue, pname))
+			vd.addErr(vd.validateVal(sch, pvalue, pname, false))
 		}
 
 		// patternProperties --
 		for regex, sch := range s.PatternProperties {
 			if regex.MatchString(pname) {
 				evaluated = true
-				vd.addErr(vd.validateVal(sch, pvalue, pname))
+				vd.addErr(vd.validateVal(sch, pvalue, pname, false))
 			}
 		}
 
@@ -273,7 +276,7 @@ func (vd *validator) objValidate(obj map[string]any) {
 					additionalPros = append(additionalPros, pname)
 				}
 			case *Schema:
-				vd.addErr(vd.validateVal(additional, pvalue, pname))
+				vd.addErr(vd.validateVal(additional, pvalue, pname, false))
 			}
 		}
 
@@ -292,6 +295,9 @@ func (vd *validator) objValidate(obj map[string]any) {
 	// propertyNames --
 	if s.PropertyNames != nil {
 		for pname := range obj {
+			if vd.stop() {
+				return
+			}
 			sch, meta, resources := s.PropertyNames, vd.meta, vd.resources
 			res := vd.metaResource(sch)
 			if res != nil {
@@ -314,6 +320,9 @@ func (vd *validator) objValidate(obj map[string]any) {
 
 	// dependentSchemas --
 	for pname, sch := range s.DependentSchemas {
+		if vd.stop() {
+			return
+		}
 		if _, ok := obj[pname]; ok {
 			vd.addErr(vd.validateSelf(sch, "", false))
 		}
@@ -321,6 +330,9 @@ func (vd *validator) objValidate(obj map[string]any) {
 
 	// dependentRequired --
 	for pname, reqd := range s.DependentRequired {
+		if vd.stop() {
+			return
+		}
 		if _, ok := obj[pname]; ok {
 			if missing := vd.findMissing(obj, reqd); missing != nil {
 				vd.addError(&kind.DependentRequired{Prop: pname, Missing: missing})
@@ -363,13 +375,19 @@ func (vd *validator) arrValidate(arr []any) {
 		switch items := s.Items.(type) {
 		case *Schema:
 			for i, item := range arr {
-				vd.addErr(vd.validateVal(items, item, strconv.Itoa(i)))
+				if vd.stop() {
+					return
+				}
+				vd.addErr(vd.validateVal(items, item, strconv.Itoa(i), false))
 			}
 			evaluated = len(arr)
 		case []*Schema:
 			min := minInt(len(arr), len(items))
 			for i, item := range arr[:min] {
-				vd.addErr(vd.validateVal(items[i], item, strconv.Itoa(i)))
+				if vd.stop() {
+					return
+				}
+				vd.addErr(vd.validateVal(items[i], item, strconv.Itoa(i), false))
 			}
 			evaluated = min
 		}
@@ -383,7 +401,10 @@ func (vd *validator) arrValidate(arr []any) {
 				}
 			case *Schema:
 				for i, item := range arr[evaluated:] {
-					vd.addErr(vd.validateVal(additional, item, strconv.Itoa(evaluated+i)))
+					if vd.stop() {
+						return
+					}
+					vd.addErr(vd.validateVal(additional, item, strconv.Itoa(evaluated+i), false))
 				}
 			}
 		}
@@ -392,40 +413,62 @@ func (vd *validator) arrValidate(arr []any) {
 
 		// prefixItems --
 		for i, item := range arr[:evaluated] {
-			vd.addErr(vd.validateVal(s.PrefixItems[i], item, strconv.Itoa(i)))
+			if vd.stop() {
+				return
+			}
+			vd.addErr(vd.validateVal(s.PrefixItems[i], item, strconv.Itoa(i), false))
 		}
 
 		// items2020 --
 		if s.Items2020 != nil {
 			for i, item := range arr[evaluated:] {
-				vd.addErr(vd.validateVal(s.Items2020, item, strconv.Itoa(evaluated+i)))
+				if vd.stop() {
+					return
+				}
+				vd.addErr(vd.validateVal(s.Items2020, item, strconv.Itoa(evaluated+i), false))
 			}
 		}
 	}
 
 	// contains --
-	if s.Contains != nil {
-		var errors []*ValidationError
+	if s.Contains != nil && !vd.stop() {
 		var matched []int
 
+		// verdicts first, and errors of the failed items only when contains
+		// fails
 		for i, item := range arr {
-			if err := vd.validateVal(s.Contains, item, strconv.Itoa(i)); err != nil {
-				errors = append(errors, err.(*ValidationError))
-			} else {
+			if vd.validateVal(s.Contains, item, strconv.Itoa(i), true) == nil {
 				matched = append(matched, i)
 				if s.DraftVersion >= 2020 && vd.ev != nil {
 					vd.ev.addItem(i)
 				}
 			}
 		}
+		failedItems := func() []*ValidationError {
+			if vd.boolResult {
+				return nil
+			}
+			var errors []*ValidationError
+			next := 0 // index into matched, which is ascending
+			for i, item := range arr {
+				if next < len(matched) && matched[next] == i {
+					next++
+					continue
+				}
+				if err := vd.validateVal(s.Contains, item, strconv.Itoa(i), false); err != nil {
+					errors = append(errors, err.(*ValidationError))
+				}
+			}
+			return errors
+		}
 
 		// minContains --
 		if s.MinContains != nil {
 			if len(matched) < *s.MinContains {
-				vd.addErrors(errors, &kind.MinContains{Got: matched, Want: *s.MinContains})
+				vd.addErrors(failedItems(), &kind.MinContains{Got: matched, Want: *s.MinContains})
 			}
 		} else if len(matched) == 0 {
-			vd.addErrors(errors, &kind.Contains{})
+			vd.addErrors(failedItems(), &kind.Contains{})
 		}
 
 		// maxContains --
@@ -584,7 +627,7 @@ func (vd *validator) condValidate() {
 	}
 
 	// allOf --
-	if len(s.AllOf) > 0 {
+	if len(s.AllOf) > 0 && !vd.stop() {
 		var errors []*ValidationError
 		for _, sch := range s.AllOf {
 			if err := vd.validateSelf(sch, "", false); err != nil {
@@ -599,14 +642,26 @@ func (vd *validator) condValidate() {
 		}
 	}
 
-	// anyOf
-	if len(s.AnyOf) > 0 {
-		var matched bool
+	// anyOf, oneOf: branches first run for a verdict only, and the errors of
+	// failed branches are built only when the keyword fails
+	branchErrors := func(schemas []*Schema) []*ValidationError {
+		if vd.boolResult {
+			return nil
+		}
 		var errors []*ValidationError
-		for _, sch := range s.AnyOf {
+		for _, sch := range schemas {
 			if err := vd.validateSelf(sch, "", false); err != nil {
 				errors = append(errors, err.(*ValidationError))
-			} else {
+			}
+		}
+		return errors
+	}
+
+	// anyOf
+	if len(s.AnyOf) > 0 && !vd.stop() {
+		var matched bool
+		for _, sch := range s.AnyOf {
+			if vd.validateSelf(sch, "", true) == nil {
 				matched = true
 				// for uneval, all schemas must be evaluated
 				if vd.ev.done(vd.v) {
@@ -615,20 +670,15 @@ func (vd *validator) condValidate() {
 			}
 		}
 		if !matched {
-			vd.addErrors(errors, &kind.AnyOf{})
+			vd.addErrors(branchErrors(s.AnyOf), &kind.AnyOf{})
 		}
 	}
 
 	// oneOf
-	if len(s.OneOf) > 0 {
+	if len(s.OneOf) > 0 && !vd.stop() {
 		var matched = -1
-		var errors []*ValidationError
 		for i, sch := range s.OneOf {
-			if err := vd.validateSelf(sch, "", matched != -1); err != nil {
-				if matched == -1 {
-					errors = append(errors, err.(*ValidationError))
-				}
-			} else {
+			if vd.validateSelf(sch, "", true) == nil {
 				if matched == -1 {
 					matched = i
 				} else {
@@ -638,12 +688,12 @@ func (vd *validator) condValidate() {
 			}
 		}
 		if matched == -1 {
-			vd.addErrors(errors, &kind.OneOf{Subschemas: nil})
+			vd.addErrors(branchErrors(s.OneOf), &kind.OneOf{Subschemas: nil})
 		}
 	}
 
 	// if, then, else --
-	if s.If != nil {
+	if s.If != nil && !vd.stop() {
 		if vd.validateSelf(s.If, "", true) == nil {
 			if s.Then != nil {
 				vd.addErr(vd.validateSelf(s.Then, "", false))
@@ -661,8 +711,11 @@ func (vd *validator) unevalValidate() {
 	if obj, ok := vd.v.(map[string]any); ok && s.UnevaluatedProperties != nil {
 		if ev := vd.ev; !ev.allProps {
 			for pname, pvalue := range obj {
+				if vd.stop() {
+					return
+				}
 				if _, done := ev.props[pname]; !done {
-					vd.addErr(vd.validateVal(s.UnevaluatedProperties, pvalue, pname))
+					vd.addErr(vd.validateVal(s.UnevaluatedProperties, pvalue, pname, false))
 				}
 			}
 			ev.allProps = true
@@ -673,8 +726,11 @@ func (vd *validator) unevalValidate() {
 	if arr, ok := vd.v.([]any); ok && s.UnevaluatedItems != nil {
 		if ev := vd.ev; !ev.allItems {
 			for i := ev.prefix; i < len(arr); i++ {
+				if vd.stop() {
+					return
+				}
 				if _, done := ev.items[i]; !done {
-					vd.addErr(vd.validateVal(s.UnevaluatedItems, arr[i], strconv.Itoa(i)))
+					vd.addErr(vd.validateVal(s.UnevaluatedItems, arr[i], strconv.Itoa(i), false))
 				}
 			}
 			ev.allItems = true
@@ -723,7 +779,7 @@ func (vd *validator) validateSelf(sch *Schema, refKw string, boolResult bool) er
 	}
 }
 
-func (vd *validator) validateVal(sch *Schema, v any, vtok string) error {
+func (vd *validator) validateVal(sch *Schema, v any, vtok string, boolResult bool) error {
 	vloc := append(vd.vloc, vtok)
 	scp := vd.scp.child(sch, "", vd.scp.vid+1)
 	subvd := validator{
@@ -732,7 +788,7 @@ func (vd *validator) validateVal(sch *Schema, v any, vtok string) error {
 		sch:          sch,
 		scp:          scp,
 		errors:       nil,
-		boolResult:   vd.boolResult,
+		boolResult:   vd.boolResult || boolResult,
 		regexpEngine: vd.regexpEngine,
 		meta:         vd.meta,
 		resources:    vd.resources,
@@ -867,6 +923,12 @@ func (vd *validator) error(kind ErrorKind) *ValidationError {
 		ErrorKind:        kind,
 		Causes:           nil,
 	}
+}
+
+// stop reports whether the remaining keywords cannot change the result: in
+// boolean mode the first error decides it.
+func (vd *validator) stop() bool {
+	return vd.boolResult && len(vd.errors) > 0
 }
 
 func (vd *validator) addErr(err error) {

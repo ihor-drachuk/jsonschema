@@ -64,7 +64,7 @@ func (ctx *ValidatorContext) Validate(sch *Schema, v any, vpath []string) error 
 	case 0:
 		return ctx.vd.validateSelf(sch, "", false)
 	case 1:
-		return ctx.vd.validateVal(sch, v, vpath[0])
+		return ctx.vd.validateVal(sch, v, vpath[0], false)
 	default:
 		return ctx.vd.validateValue(sch, v, vpath)
 	}
