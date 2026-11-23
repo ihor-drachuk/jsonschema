@@ -36,6 +36,19 @@ func (k *DepthLimit) LocalizedString(p *message.Printer) string {
 
 // --
 
+// ErrorsTruncated stands for the errors that ValidateLimits left out.
+type ErrorsTruncated struct{}
+
+func (*ErrorsTruncated) KeywordPath() []string {
+	return nil
+}
+
+func (*ErrorsTruncated) LocalizedString(p *message.Printer) string {
+	return p.Sprintf("more errors not shown")
+}
+
+// --
+
 type LargeNumber struct {
 	Value any
 }

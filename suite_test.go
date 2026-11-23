@@ -115,6 +115,15 @@ func testFile(t *testing.T, suite, fpath string, draft *jsonschema.Draft) {
 			if got, err := sch.ValidBudget(test.Data, 1<<40); err != nil || got != test.Valid {
 				t.Fatalf("        ValidBudget: valid: got %v, %v, want %v", got, err, test.Valid)
 			}
+			for _, lim := range []jsonschema.Limits{{MaxLeaves: 32}, {MaxLeaves: 1}} {
+				verr, err := sch.ValidateLimits(test.Data, 1<<40, lim)
+				if err != nil {
+					t.Fatalf("        ValidateLimits(%+v): %v", lim, err)
+				}
+				if got := verr == nil; got != test.Valid {
+					t.Fatalf("        ValidateLimits(%+v): valid: got %v, want %v", lim, got, test.Valid)
+				}
+			}
 			for _, maxErrors := range []int{1, 2, 3, 10} {
 				if got := sch.ValidateMax(test.Data, maxErrors) == nil; got != test.Valid {
 					t.Fatalf("        ValidateMax(%d): valid: got %v, want %v", maxErrors, got, test.Valid)

@@ -8,6 +8,7 @@ import (
 
 	"github.com/santhosh-tekuri/jsonschema/v6/internal/regexp"
 	"github.com/santhosh-tekuri/jsonschema/v6/internal/steps"
+	"github.com/santhosh-tekuri/jsonschema/v6/kind"
 )
 
 // ErrBudgetExhausted is matched by errors.Is for every *BudgetError.
@@ -40,15 +41,99 @@ func (sch *Schema) ValidBudget(v any, budget int64) (bool, error) {
 		return false, &BudgetError{Budget: budget}
 	}
 	meter := steps.New(budget)
-	vd := newRootValidator(sch, v)
-	vd.boolResult = true
-	vd.meter = meter
-	var valid bool
+	var err error
 	// an exhausted meter panics where it runs out, so that no more work is done
-	if !meter.Run(func() { valid = vd.validate() == nil }) {
+	if !meter.Run(func() { err = sch.validate(v, nil, nil, nil, false, nil, runOpts{boolResult: true, meter: meter}) }) {
 		return false, &BudgetError{Budget: budget, Spent: meter.Spent()}
 	}
-	return valid, nil
+	return err == nil, nil
+}
+
+// Limits bounds the errors of one detailed validation.
+type Limits struct {
+	// MaxLeaves is the number of leaf errors kept, when it is above 0.
+	// With 0 or less, every leaf error is kept.
+	MaxLeaves int
+}
+
+// ValidateLimits validates v against sch like Validate, spending at most
+// budget steps on it as ValidBudget does, and keeps the errors within lim.
+// It returns (nil, nil) for a valid value and (*ValidationError, nil) for an
+// invalid one. When the budget runs out, or budget <= 0, the verdict is
+// unknown, and it returns (nil, *BudgetError).
+//
+// The *ValidationError has at most lim.MaxLeaves leaf errors, and then one
+// more leaf of kind kind.ErrorsTruncated when errors were left out. Errors
+// that extensions add with AddError, or with AddErrors and no causes, count
+// as leaves; errors they add with AddErr, or with AddErrors and causes, are
+// not counted.
+//
+// Under a step budget the Got value of a number error is cut to its first 40
+// significant digits, with the exponent clamped to +-400, when the exact
+// value has more than 4096 digits or a larger exponent.
+//
+// Leaving errors out never makes an invalid value valid, unless an
+// extension drops the errors of a subschema it validated.
+func (sch *Schema) ValidateLimits(v any, budget int64, lim Limits) (*ValidationError, error) {
+	if budget <= 0 {
+		return nil, &BudgetError{Budget: budget}
+	}
+	meter := steps.New(budget)
+	limit := &errorLimit{maxLeaves: max(lim.MaxLeaves, 0)}
+	var err error
+	if !meter.Run(func() { err = sch.validate(v, nil, nil, nil, false, nil, runOpts{meter: meter, limit: limit}) }) {
+		return nil, &BudgetError{Budget: budget, Spent: meter.Spent()}
+	}
+	verr, ok := err.(*ValidationError)
+	if !ok {
+		return nil, nil
+	}
+	if limit.truncated {
+		verr.Causes = append(verr.Causes, &ValidationError{
+			SchemaURL:        sch.Location,
+			InstanceLocation: []string{},
+			ErrorKind:        &kind.ErrorsTruncated{},
+		})
+	}
+	return verr, nil
+}
+
+// errorLimit counts the leaf errors of one detailed validation. Only
+// detailed validators count, because errors of boolean mode are dropped.
+type errorLimit struct {
+	maxLeaves, leaves int
+	truncated         bool // a leaf was left out
+}
+
+func (l *errorLimit) isTruncated() bool {
+	return l != nil && l.truncated
+}
+
+// leaf returns the error of a failed keyword check, or nil when it is left
+// out to keep the limits.
+func (vd *validator) leaf(k ErrorKind) *ValidationError {
+	lim := vd.limit
+	if vd.boolResult || lim == nil {
+		return vd.error(k)
+	}
+	if lim.truncated {
+		return nil
+	}
+	if lim.maxLeaves > 0 && lim.leaves >= lim.maxLeaves {
+		lim.truncated = true
+		return nil
+	}
+	lim.leaves++
+	return vd.error(k)
+}
+
+// fail is leaf for a check whose error is returned: nil means that the
+// error was left out, and the subschema passes.
+func (vd *validator) fail(k ErrorKind) error {
+	if verr := vd.leaf(k); verr != nil {
+		return verr
+	}
+	return nil
 }
 
 // --

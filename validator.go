@@ -15,7 +15,7 @@ import (
 )
 
 func (sch *Schema) Validate(v any) error {
-	return sch.validate(v, nil, nil, nil, false, nil, 0, nil)
+	return sch.validate(v, nil, nil, nil, false, nil, runOpts{})
 }
 
 // ValidateMax is like Validate, but every schema stops collecting errors once it
@@ -23,19 +23,43 @@ func (sch *Schema) Validate(v any) error {
 // The limit applies to each list of causes in the error tree, not to the total.
 // The verdict is the same as Validate's. maxErrors <= 0 means no limit.
 func (sch *Schema) ValidateMax(v any, maxErrors int) error {
-	return sch.validate(v, nil, nil, nil, false, nil, max(maxErrors, 0), nil)
+	return sch.validate(v, nil, nil, nil, false, nil, runOpts{maxErrors: max(maxErrors, 0)})
 }
 
-func (sch *Schema) validate(v any, regexpEngine RegexpEngine, meta *Schema, resources map[jsonPointer]*resource, assertVocabs bool, vocabularies map[string]*Vocabulary, maxErrors int, meter *steps.Meter) error {
-	meter.Charge(rootSteps)
-	vd := newRootValidator(sch, v)
-	vd.maxErrors = maxErrors
-	vd.meter = meter
-	vd.regexpEngine = regexpEngine
-	vd.meta = meta
-	vd.resources = resources
-	vd.assertVocabs = assertVocabs
-	vd.vocabularies = vocabularies
+// runOpts are the settings of a validation that the validations it starts
+// for propertyNames and contentSchema take over.
+type runOpts struct {
+	boolResult bool
+	maxErrors  int
+	meter      *steps.Meter
+	limit      *errorLimit
+}
+
+func (vd *validator) runOpts() runOpts {
+	return runOpts{boolResult: vd.boolResult, maxErrors: vd.maxErrors, meter: vd.meter, limit: vd.limit}
+}
+
+func (sch *Schema) validate(v any, regexpEngine RegexpEngine, meta *Schema, resources map[jsonPointer]*resource, assertVocabs bool, vocabularies map[string]*Vocabulary, run runOpts) error {
+	run.meter.Charge(rootSteps)
+	vd := validator{
+		v:            v,
+		vloc:         make([]string, 0, 8),
+		sch:          sch,
+		scp:          &scope{sch, "", 0, nil},
+		ss:           &scopeStack{s: make([]scope, 0, 8)},
+		ev:           newEvalState(v, sch),
+		errors:       nil,
+		boolErr:      &ValidationError{},
+		boolResult:   run.boolResult,
+		maxErrors:    run.maxErrors,
+		meter:        run.meter,
+		limit:        run.limit,
+		regexpEngine: regexpEngine,
+		meta:         meta,
+		resources:    resources,
+		assertVocabs: assertVocabs,
+		vocabularies: vocabularies,
+	}
 	if err := vd.validate(); err != nil {
 		verr := err.(*ValidationError)
 		var causes []*ValidationError
@@ -55,18 +79,6 @@ func (sch *Schema) validate(v any, regexpEngine RegexpEngine, meta *Schema, reso
 	return nil
 }
 
-func newRootValidator(sch *Schema, v any) validator {
-	return validator{
-		v:       v,
-		vloc:    make([]string, 0, 8),
-		sch:     sch,
-		scp:     &scope{sch, "", 0, nil},
-		ss:      &scopeStack{s: make([]scope, 0, 8)},
-		ev:      newEvalState(v, sch),
-		boolErr: &ValidationError{},
-	}
-}
-
 type validator struct {
 	v            any
 	vloc         []string
@@ -79,6 +91,7 @@ type validator struct {
 	boolResult   bool             // is interested to know valid or not (but not actuall error)
 	maxErrors    int              // errors kept in errors and in each list of causes; 0 = no limit
 	meter        *steps.Meter     // step budget of the whole validation; nil: no budget
+	limit        *errorLimit      // leaf errors of the whole validation; nil: no limit
 	regexpEngine RegexpEngine
 
 	// meta validation
@@ -91,7 +104,7 @@ type validator struct {
 func (vd *validator) validate() error {
 	vd.meter.Charge(visitSteps)
 	if len(vd.vloc) > 10000 {
-		return vd.error(&kind.DepthLimit{})
+		return vd.fail(&kind.DepthLimit{})
 	}
 	s := vd.sch
 	v := vd.v
@@ -101,7 +114,7 @@ func (vd *validator) validate() error {
 		if *s.Bool {
 			return nil
 		} else {
-			return vd.error(&kind.FalseSchema{})
+			return vd.fail(&kind.FalseSchema{})
 		}
 	}
 
@@ -123,7 +136,7 @@ func (vd *validator) validate() error {
 		vd.meter.Charge(visitSteps * depth)
 		loc1, loc2 := vd.scp.kwLoc(), scp.kwLoc()
 		vd.meter.Charge(int64(len(loc1)+len(loc2)) * depth / 64)
-		return vd.error(&kind.RefCycle{
+		return vd.fail(&kind.RefCycle{
 			URL:              s.Location,
 			KeywordLocation1: loc1,
 			KeywordLocation2: loc2,
@@ -132,7 +145,7 @@ func (vd *validator) validate() error {
 
 	t := typeOf(v)
 	if t == invalidType {
-		return vd.error(&kind.InvalidJsonValue{Value: v})
+		return vd.fail(&kind.InvalidJsonValue{Value: v})
 	}
 
 	// type --
@@ -147,7 +160,7 @@ func (vd *validator) validate() error {
 				// boolean mode drops the error kind, so we don't build it
 				return vd.boolErr
 			}
-			return vd.error(&kind.Type{Got: t.String(), Want: s.Types.ToStrings()})
+			return vd.fail(&kind.Type{Got: t.String(), Want: s.Types.ToStrings()})
 		}
 	}
 
@@ -155,12 +168,12 @@ func (vd *validator) validate() error {
 	if s.Const != nil {
 		ok, k := equals(v, *s.Const, vd.meter)
 		if k != nil {
-			return vd.error(k)
+			return vd.fail(k)
 		} else if !ok {
 			if vd.boolResult {
 				return vd.boolErr
 			}
-			return vd.error(&kind.Const{Got: v, Want: *s.Const})
+			return vd.fail(&kind.Const{Got: v, Want: *s.Const})
 		}
 	}
 
@@ -172,7 +185,7 @@ func (vd *validator) validate() error {
 			for _, item := range s.Enum.candidates(v, vd.meter) {
 				ok, k := equals(v, item, vd.meter)
 				if k != nil {
-					return vd.error(k)
+					return vd.fail(k)
 				} else if ok {
 					matched = true
 					break
@@ -183,7 +196,7 @@ func (vd *validator) validate() error {
 			if vd.boolResult {
 				return vd.boolErr
 			}
-			return vd.error(&kind.Enum{Got: v, Want: s.Enum.Values})
+			return vd.fail(&kind.Enum{Got: v, Want: s.Enum.Values})
 		}
 	}
 
@@ -197,7 +210,7 @@ func (vd *validator) validate() error {
 			err = s.Format.Validate(v)
 		}
 		if err != nil {
-			return vd.error(&kind.Format{Got: v, Want: s.Format.Name, Err: err})
+			return vd.fail(&kind.Format{Got: v, Want: s.Format.Name, Err: err})
 		}
 	}
 
@@ -356,7 +369,7 @@ func (vd *validator) objValidate(obj map[string]any) {
 				meta = res.dialect.getSchema(vd.assertVocabs, vd.vocabularies)
 				sch = meta
 			}
-			if err := sch.validate(pname, vd.regexpEngine, meta, resources, vd.assertVocabs, vd.vocabularies, vd.maxErrors, vd.meter); err != nil {
+			if err := sch.validate(pname, vd.regexpEngine, meta, resources, vd.assertVocabs, vd.vocabularies, vd.runOpts()); err != nil {
 				verr := err.(*ValidationError)
 				verr.InstanceLocation = vd.instanceLocation()
 				verr.SchemaURL = s.PropertyNames.Location
@@ -615,7 +628,7 @@ func (vd *validator) strValidate(str string) {
 			meta = res.dialect.getSchema(vd.assertVocabs, vd.vocabularies)
 			sch = meta
 		}
-		if err = sch.validate(*deserialized, vd.regexpEngine, meta, resources, vd.assertVocabs, vd.vocabularies, vd.maxErrors, vd.meter); err != nil {
+		if err = sch.validate(*deserialized, vd.regexpEngine, meta, resources, vd.assertVocabs, vd.vocabularies, vd.runOpts()); err != nil {
 			verr := err.(*ValidationError)
 			verr.InstanceLocation = vd.instanceLocation()
 			verr.SchemaURL = s.Location
@@ -844,8 +857,9 @@ func (vd *validator) validateSelf(sch *Schema, refKw string, boolResult bool) er
 		errors:       nil,
 		boolResult:   vd.boolResult || boolResult,
 		maxErrors:    vd.maxErrors,
-		boolErr:      vd.boolErr,
 		meter:        vd.meter,
+		limit:        vd.limit,
+		boolErr:      vd.boolErr,
 		regexpEngine: vd.regexpEngine,
 		meta:         vd.meta,
 		resources:    vd.resources,
@@ -903,8 +917,9 @@ func (vd *validator) validateVal(sch *Schema, v any, vtok string, boolResult boo
 		errors:       nil,
 		boolResult:   vd.boolResult || boolResult,
 		maxErrors:    vd.maxErrors,
-		boolErr:      vd.boolErr,
 		meter:        vd.meter,
+		limit:        vd.limit,
+		boolErr:      vd.boolErr,
 		regexpEngine: vd.regexpEngine,
 		meta:         vd.meta,
 		resources:    vd.resources,
@@ -929,8 +944,9 @@ func (vd *validator) validateValue(sch *Schema, v any, vpath []string) error {
 		errors:       nil,
 		boolResult:   vd.boolResult,
 		maxErrors:    vd.maxErrors,
-		boolErr:      vd.boolErr,
 		meter:        vd.meter,
+		limit:        vd.limit,
+		boolErr:      vd.boolErr,
 		regexpEngine: vd.regexpEngine,
 		meta:         vd.meta,
 		resources:    vd.resources,
@@ -1069,7 +1085,12 @@ func (vd *validator) error(kind ErrorKind) *ValidationError {
 
 // stop reports whether the remaining keywords cannot change the result: in
 // boolean mode the first error decides it, and with maxErrors the list is full.
+// After ValidateLimits left an error out, detailed validators stop too,
+// because no error they find would be kept.
 func (vd *validator) stop() bool {
+	if vd.limit.isTruncated() && !vd.boolResult {
+		return true
+	}
 	return len(vd.errors) > 0 && (vd.boolResult || vd.full(vd.errors))
 }
 
@@ -1087,13 +1108,27 @@ func (vd *validator) addErr(err error) {
 }
 
 func (vd *validator) addError(kind ErrorKind) {
-	if !vd.full(vd.errors) {
-		vd.errors = append(vd.errors, vd.error(kind))
+	if vd.full(vd.errors) {
+		return
+	}
+	if verr := vd.leaf(kind); verr != nil {
+		vd.errors = append(vd.errors, verr)
 	}
 }
 
 func (vd *validator) addErrors(errors []*ValidationError, kind ErrorKind) {
 	if vd.full(vd.errors) {
+		return
+	}
+	if len(errors) == 0 {
+		// A node without causes is a leaf of the error tree, so we count it in
+		// the limits of ValidateLimits as addError does.
+		if verr := vd.leaf(kind); verr != nil {
+			if verr != vd.boolErr {
+				verr.Causes = errors
+			}
+			vd.errors = append(vd.errors, verr)
+		}
 		return
 	}
 	if vd.full(errors) {
