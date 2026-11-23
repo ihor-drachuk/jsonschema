@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/maphash"
 	"math"
+	"math/bits"
 	gourl "net/url"
 	"path/filepath"
 	"runtime"
@@ -13,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/santhosh-tekuri/jsonschema/v6/internal/steps"
 	"github.com/santhosh-tekuri/jsonschema/v6/kind"
 	"golang.org/x/text/message"
 )
@@ -294,7 +296,10 @@ func quote(s string) string {
 	return "'" + s[1:len(s)-1] + "'"
 }
 
-func equals(v1, v2 any) (bool, ErrorKind) {
+// equals reports whether v1 and v2 are equal JSON values, and charges meter
+// for every value it compares; a nil meter has no budget.
+func equals(v1, v2 any, meter *steps.Meter) (bool, ErrorKind) {
+	meter.Charge(1)
 	switch v1 := v1.(type) {
 	case map[string]any:
 		v2, ok := v2.(map[string]any)
@@ -306,7 +311,7 @@ func equals(v1, v2 any) (bool, ErrorKind) {
 			if !ok {
 				return false, nil
 			}
-			if ok, k := equals(val1, val2); !ok || k != nil {
+			if ok, k := equals(val1, val2, meter); !ok || k != nil {
 				return ok, k
 			}
 		}
@@ -317,7 +322,7 @@ func equals(v1, v2 any) (bool, ErrorKind) {
 			return false, nil
 		}
 		for i := range v1 {
-			if ok, k := equals(v1[i], v2[i]); !ok || k != nil {
+			if ok, k := equals(v1[i], v2[i], meter); !ok || k != nil {
 				return ok, k
 			}
 		}
@@ -328,12 +333,14 @@ func equals(v1, v2 any) (bool, ErrorKind) {
 		v2, ok := v2.(bool)
 		return ok && v1 == v2, nil
 	case string:
+		meter.Charge(int64(len(v1)) / 64)
 		v2, ok := v2.(string)
 		return ok && v1 == v2, nil
 	case json.Number, float32, float64, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
 		if typeOf(v2) != numberType {
 			return false, nil
 		}
+		meter.Charge(numberSteps(v1) + numberSteps(v2))
 		num1, ok := parseNumber(v1)
 		if !ok {
 			return false, &kind.LargeNumber{Value: v1}
@@ -342,17 +349,20 @@ func equals(v1, v2 any) (bool, ErrorKind) {
 		if !ok {
 			return false, &kind.LargeNumber{Value: v2}
 		}
+		meter.Charge(num1.cmpSteps(num2))
 		return num1.cmp(num2) == 0, nil
 	default:
 		return false, &kind.InvalidJsonValue{Value: v1}
 	}
 }
 
-func duplicates(arr []any) (int, int, ErrorKind) {
+// duplicates returns the indexes of two equal items of arr, and charges
+// meter for every value it hashes and compares.
+func duplicates(arr []any, meter *steps.Meter) (int, int, ErrorKind) {
 	if len(arr) <= 20 {
 		for i := 1; i < len(arr); i++ {
 			for j := 0; j < i; j++ {
-				if ok, k := equals(arr[i], arr[j]); ok || k != nil {
+				if ok, k := equals(arr[i], arr[j], meter); ok || k != nil {
 					return j, i, k
 				}
 			}
@@ -363,15 +373,16 @@ func duplicates(arr []any) (int, int, ErrorKind) {
 	m := make(map[uint64][]int)
 	h := new(maphash.Hash)
 	for i, item := range arr {
+		meter.Charge(hashInsertSteps)
 		h.Reset()
-		if k := writeHash(item, h); k != nil {
+		if k := writeHash(item, h, meter); k != nil {
 			return -1, -1, k
 		}
 		hash := h.Sum64()
 		indexes, ok := m[hash]
 		if ok {
 			for _, j := range indexes {
-				if ok, k := equals(item, arr[j]); ok || k != nil {
+				if ok, k := equals(item, arr[j], meter); ok || k != nil {
 					return j, i, k
 				}
 			}
@@ -389,19 +400,24 @@ func writeLen(h *maphash.Hash, n int) {
 	_, _ = h.Write(buf[:binary.PutUvarint(buf[:], uint64(n))])
 }
 
-func writeHash(v any, h *maphash.Hash) ErrorKind {
+// writeHash writes v to h so that equal values hash the same, and charges
+// meter for every value it hashes; a nil meter has no budget.
+func writeHash(v any, h *maphash.Hash, meter *steps.Meter) ErrorKind {
+	meter.Charge(1)
 	switch v := v.(type) {
 	case map[string]any:
 		_ = h.WriteByte(0)
 		writeLen(h, len(v))
+		// sorting the keys
+		meter.Charge(int64(len(v) * bits.Len(uint(len(v)))))
 		props := make([]string, 0, len(v))
 		for prop := range v {
 			props = append(props, prop)
 		}
 		slices.Sort(props)
 		for _, prop := range props {
-			writeHash(prop, h)
-			if k := writeHash(v[prop], h); k != nil {
+			writeHash(prop, h, meter)
+			if k := writeHash(v[prop], h, meter); k != nil {
 				return k
 			}
 		}
@@ -409,7 +425,7 @@ func writeHash(v any, h *maphash.Hash) ErrorKind {
 		_ = h.WriteByte(1)
 		writeLen(h, len(v))
 		for _, item := range v {
-			if k := writeHash(item, h); k != nil {
+			if k := writeHash(item, h, meter); k != nil {
 				return k
 			}
 		}
@@ -423,15 +439,18 @@ func writeHash(v any, h *maphash.Hash) ErrorKind {
 			_ = h.WriteByte(0)
 		}
 	case string:
+		meter.Charge(int64(len(v)) / 64)
 		_ = h.WriteByte(4)
 		writeLen(h, len(v))
 		_, _ = h.WriteString(v)
 	case json.Number, float32, float64, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+		meter.Charge(numberSteps(v))
 		_ = h.WriteByte(5)
 		num, ok := parseNumber(v)
 		if !ok {
 			return &kind.LargeNumber{Value: v}
 		}
+		meter.Charge(num.hashSteps())
 		num.writeHash(h)
 	default:
 		return &kind.InvalidJsonValue{Value: v}

@@ -76,7 +76,7 @@ func TestEquals(t *testing.T) {
 		{json.Number("1"), "1", false},
 	}
 	for _, test := range tests {
-		got, k := equals(test.v1, test.v2)
+		got, k := equals(test.v1, test.v2, nil)
 		if k != nil {
 			t.Error("got error:", k)
 			continue
@@ -106,10 +106,10 @@ func TestHashEquals(t *testing.T) {
 	hash := new(maphash.Hash)
 	for _, test := range tests {
 		hash.Reset()
-		writeHash(test.v1, hash)
+		writeHash(test.v1, hash, nil)
 		h1 := hash.Sum64()
 		hash.Reset()
-		writeHash(test.v2, hash)
+		writeHash(test.v2, hash, nil)
 		h2 := hash.Sum64()
 		got := h1 == h2
 		if got != test.want {

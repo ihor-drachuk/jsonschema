@@ -22,6 +22,8 @@ import (
 	"hash/maphash"
 	"math"
 	"math/big"
+
+	"github.com/santhosh-tekuri/jsonschema/v6/internal/steps"
 )
 
 // Schema is the representation of a compiled
@@ -284,7 +286,7 @@ func newEnum(arr []any) *Enum {
 		h.SetSeed(e.seed)
 		for _, item := range arr {
 			h.Reset()
-			if writeHash(item, &h) != nil {
+			if writeHash(item, &h, nil) != nil {
 				e.index = nil
 				break
 			}
@@ -300,13 +302,13 @@ func newEnum(arr []any) *Enum {
 // index cannot be used, because Values got another length or backing array
 // after compile, or v cannot be hashed. An element changed in place is not
 // detected.
-func (e *Enum) candidates(v any) []any {
+func (e *Enum) candidates(v any, meter *steps.Meter) []any {
 	if e.index == nil || len(e.Values) != len(e.indexed) || &e.Values[0] != &e.indexed[0] {
 		return e.Values
 	}
 	var h maphash.Hash
 	h.SetSeed(e.seed)
-	if writeHash(v, &h) != nil {
+	if writeHash(v, &h, meter) != nil {
 		return e.Values
 	}
 	return e.index[h.Sum64()]

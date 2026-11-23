@@ -1,0 +1,197 @@
+package jsonschema
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/big"
+
+	"github.com/santhosh-tekuri/jsonschema/v6/internal/regexp"
+	"github.com/santhosh-tekuri/jsonschema/v6/internal/steps"
+)
+
+// ErrBudgetExhausted is matched by errors.Is for every *BudgetError.
+var ErrBudgetExhausted = errors.New("jsonschema: step budget exhausted")
+
+// BudgetError reports that validation stopped because its step budget ran
+// out. The verdict is unknown.
+type BudgetError struct {
+	Budget int64 // steps allowed
+	Spent  int64 // steps charged when validation stopped
+}
+
+func (e *BudgetError) Error() string {
+	return fmt.Sprintf("jsonschema: step budget exhausted: %d steps allowed, %d charged", e.Budget, e.Spent)
+}
+
+// Is reports whether target is ErrBudgetExhausted.
+func (e *BudgetError) Is(target error) bool {
+	return target == ErrBudgetExhausted
+}
+
+// ValidBudget reports whether v is valid against sch, without building
+// errors, and spends at most budget steps on it. The work of validation is
+// charged in steps: 8 per subschema visit, 1 per regexp step, and the work
+// proportional to the size of v or of the schema (members and items
+// iterated, bytes compared, hashed, parsed or decoded). When the budget runs
+// out, or budget <= 0, it returns false and a *BudgetError.
+func (sch *Schema) ValidBudget(v any, budget int64) (bool, error) {
+	if budget <= 0 {
+		return false, &BudgetError{Budget: budget}
+	}
+	meter := steps.New(budget)
+	vd := newRootValidator(sch, v)
+	vd.boolResult = true
+	vd.meter = meter
+	var valid bool
+	// an exhausted meter panics where it runs out, so that no more work is done
+	if !meter.Run(func() { valid = vd.validate() == nil }) {
+		return false, &BudgetError{Budget: budget, Spent: meter.Spent()}
+	}
+	return valid, nil
+}
+
+// --
+
+// visitSteps is the cost of one subschema visit.
+const visitSteps = 8
+
+// rootSteps is the cost of starting a validation. propertyNames and
+// contentSchema start one per value, and each allocates a validator, its
+// stacks and the error that wraps its result.
+const rootSteps = 16
+
+// memberSteps is the cost of one object member in a loop over the members,
+// which reads the map and looks the name up in the schema.
+const memberSteps = 2
+
+// hashInsertSteps is the cost of one item in the hash index of uniqueItems.
+const hashInsertSteps = 8
+
+// bytesSteps is the cost of reading n bytes once.
+func bytesSteps(n int) int64 {
+	return int64(n)/64 + 1
+}
+
+// numberSteps is the cost of parsing the number v.
+func numberSteps(v any) int64 {
+	if n, ok := v.(json.Number); ok {
+		return bytesSteps(len(n))
+	}
+	return 1
+}
+
+// formatSteps is the cost of checking format on v. The regex format
+// compiles v, which costs more per byte than reading it.
+func formatSteps(format string, v any) int64 {
+	s, ok := v.(string)
+	if !ok {
+		return 1
+	}
+	if format == "regex" {
+		// counted repeats of Unicode classes cost about 150 ns per byte of the pattern
+		return 1024*int64(len(s)) + 1
+	}
+	// We charge 1 step per byte, because json-pointer, ipv4, semver and others
+	// split the string and parse each part, up to ~500 ns per 64 bytes, and
+	// custom formats are not measured at all.
+	return int64(len(s)) + 1
+}
+
+// encodingSteps is the cost of decoding n bytes of contentEncoding.
+func encodingSteps(n int) int64 {
+	return int64(n) + 1
+}
+
+// contentSteps is the cost of checking n bytes of content against its
+// contentMediaType, which costs more per byte than reading them.
+func contentSteps(n int) int64 {
+	// json.Decoder takes ~47 ns per byte of small tokens, so we charge 8 steps
+	// per byte.
+	return 8*int64(n) + 1
+}
+
+// ratSteps is the cost of building the exact value of x, which grows with
+// its exponent.
+func (x number) ratSteps() int64 {
+	if x.r != nil {
+		return 1
+	}
+	k := x.d.exp - int64(len(x.d.digits))
+	return max(k, -k) + int64(len(x.d.digits)) + 1
+}
+
+func (x number) cmpSteps(o number) int64 {
+	if x.r == nil && o.r == nil {
+		return int64(min(len(x.d.digits), len(o.d.digits)))/64 + 1
+	}
+	return x.ratSteps() + o.ratSteps()
+}
+
+func (x number) cmpBoundSteps(bound *big.Rat, bd decBound) int64 {
+	if x.r == nil && bd.ok && bd.rat == bound {
+		return int64(min(len(x.d.digits), len(bd.d.digits)))/64 + 1
+	}
+	return x.ratSteps() + int64(bound.Num().BitLen()+bound.Denom().BitLen())/64 + 1
+}
+
+// multipleOfSteps is the cost of x.multipleOf(q): a big.Int remainder per 18
+// digits, with a modulus of at most q's numerator times
+// 10^(bits of q's denominator).
+func (x number) multipleOfSteps(q *big.Rat) int64 {
+	qWords := int64(q.Num().BitLen()+4*q.Denom().BitLen())/64 + 1
+	if x.r == nil && q.Sign() > 0 {
+		// each remainder allocates a big.Int, so it costs 4 steps per word,
+		// and the power of 10 it builds has at most as many digits as q has bits
+		k := x.d.exp - int64(len(x.d.digits))
+		power := min(max(k, -k), int64(q.Num().BitLen()+q.Denom().BitLen()))
+		return visitSteps + 4*(int64(len(x.d.digits))/18+1)*qWords + power
+	}
+	return x.ratSteps() + qWords
+}
+
+// hashSteps is the cost of x.writeHash beyond reading its digits.
+func (x number) hashSteps() int64 {
+	if x.r != nil {
+		return int64(x.r.Num().BitLen()+x.r.Denom().BitLen())/64 + 1
+	}
+	return 0
+}
+
+// roundedRat gives the value for an error kind under a step budget: exact
+// while it has at most 4096 digits and |exp| <= 4096, otherwise cut to its
+// first 40 significant digits with |exp| clamped to 400, which is still
+// beyond the float64 range the error text prints.
+func (x number) roundedRat() *big.Rat {
+	if x.r != nil {
+		return x.r
+	}
+	d := x.d
+	if len(d.digits) <= 4096 && d.exp >= -4096 && d.exp <= 4096 {
+		return d.rat()
+	}
+	if len(d.digits) > 40 {
+		d.digits = d.digits[:40]
+	}
+	d.exp = max(-400, min(400, d.exp))
+	return d.rat()
+}
+
+// roundedRatSteps is the cost of x.roundedRat.
+func (x number) roundedRatSteps() int64 {
+	return min(x.ratSteps(), 8192)
+}
+
+// matchString matches s with re, charging the meter. Only the default
+// engine can be stopped inside a match; another engine is charged by the
+// length of s before the match.
+func (vd *validator) matchString(re Regexp, s string) bool {
+	if vd.meter == nil {
+		return re.MatchString(s)
+	}
+	if goRe, ok := re.(*regexp.Regexp); ok {
+		return goRe.MatchStringMeter(s, vd.meter)
+	}
+	vd.meter.Charge(int64(len(s)) + 1)
+	return re.MatchString(s)
+}

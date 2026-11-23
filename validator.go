@@ -9,12 +9,13 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/santhosh-tekuri/jsonschema/v6/internal/steps"
 	"github.com/santhosh-tekuri/jsonschema/v6/kind"
 	"golang.org/x/text/message"
 )
 
 func (sch *Schema) Validate(v any) error {
-	return sch.validate(v, nil, nil, nil, false, nil, 0)
+	return sch.validate(v, nil, nil, nil, false, nil, 0, nil)
 }
 
 // ValidateMax is like Validate, but every schema stops collecting errors once it
@@ -22,27 +23,19 @@ func (sch *Schema) Validate(v any) error {
 // The limit applies to each list of causes in the error tree, not to the total.
 // The verdict is the same as Validate's. maxErrors <= 0 means no limit.
 func (sch *Schema) ValidateMax(v any, maxErrors int) error {
-	return sch.validate(v, nil, nil, nil, false, nil, max(maxErrors, 0))
+	return sch.validate(v, nil, nil, nil, false, nil, max(maxErrors, 0), nil)
 }
 
-func (sch *Schema) validate(v any, regexpEngine RegexpEngine, meta *Schema, resources map[jsonPointer]*resource, assertVocabs bool, vocabularies map[string]*Vocabulary, maxErrors int) error {
-	vd := validator{
-		v:            v,
-		vloc:         make([]string, 0, 8),
-		sch:          sch,
-		scp:          &scope{sch, "", 0, nil},
-		ss:           &scopeStack{s: make([]scope, 0, 8)},
-		ev:           newEvalState(v, sch),
-		errors:       nil,
-		boolErr:      &ValidationError{},
-		boolResult:   false,
-		maxErrors:    maxErrors,
-		regexpEngine: regexpEngine,
-		meta:         meta,
-		resources:    resources,
-		assertVocabs: assertVocabs,
-		vocabularies: vocabularies,
-	}
+func (sch *Schema) validate(v any, regexpEngine RegexpEngine, meta *Schema, resources map[jsonPointer]*resource, assertVocabs bool, vocabularies map[string]*Vocabulary, maxErrors int, meter *steps.Meter) error {
+	meter.Charge(rootSteps)
+	vd := newRootValidator(sch, v)
+	vd.maxErrors = maxErrors
+	vd.meter = meter
+	vd.regexpEngine = regexpEngine
+	vd.meta = meta
+	vd.resources = resources
+	vd.assertVocabs = assertVocabs
+	vd.vocabularies = vocabularies
 	if err := vd.validate(); err != nil {
 		verr := err.(*ValidationError)
 		var causes []*ValidationError
@@ -62,6 +55,18 @@ func (sch *Schema) validate(v any, regexpEngine RegexpEngine, meta *Schema, reso
 	return nil
 }
 
+func newRootValidator(sch *Schema, v any) validator {
+	return validator{
+		v:       v,
+		vloc:    make([]string, 0, 8),
+		sch:     sch,
+		scp:     &scope{sch, "", 0, nil},
+		ss:      &scopeStack{s: make([]scope, 0, 8)},
+		ev:      newEvalState(v, sch),
+		boolErr: &ValidationError{},
+	}
+}
+
 type validator struct {
 	v            any
 	vloc         []string
@@ -73,6 +78,7 @@ type validator struct {
 	boolErr      *ValidationError // returned by failed checks of boolean mode, one per validation
 	boolResult   bool             // is interested to know valid or not (but not actuall error)
 	maxErrors    int              // errors kept in errors and in each list of causes; 0 = no limit
+	meter        *steps.Meter     // step budget of the whole validation; nil: no budget
 	regexpEngine RegexpEngine
 
 	// meta validation
@@ -83,6 +89,7 @@ type validator struct {
 }
 
 func (vd *validator) validate() error {
+	vd.meter.Charge(visitSteps)
 	if len(vd.vloc) > 10000 {
 		return vd.error(&kind.DepthLimit{})
 	}
@@ -103,15 +110,23 @@ func (vd *validator) validate() error {
 	}
 
 	// check cycle --
-	if scp := vd.scp.checkCycle(); scp != nil {
+	scp, walked := vd.scp.checkCycle()
+	vd.meter.Charge(int64(walked))
+	if scp != nil {
 		if vd.boolResult {
 			// boolean mode drops the error kind, so we don't build its locations
 			return vd.boolErr
 		}
+		// kwLoc runs a Sprintf per scope of the chain, and each copies the
+		// location built so far, so we charge the depth times the length.
+		depth := int64(vd.scp.depth())
+		vd.meter.Charge(visitSteps * depth)
+		loc1, loc2 := vd.scp.kwLoc(), scp.kwLoc()
+		vd.meter.Charge(int64(len(loc1)+len(loc2)) * depth / 64)
 		return vd.error(&kind.RefCycle{
 			URL:              s.Location,
-			KeywordLocation1: vd.scp.kwLoc(),
-			KeywordLocation2: scp.kwLoc(),
+			KeywordLocation1: loc1,
+			KeywordLocation2: loc2,
 		})
 	}
 
@@ -122,7 +137,11 @@ func (vd *validator) validate() error {
 
 	// type --
 	if s.Types != nil && !s.Types.IsEmpty() {
-		matched := s.Types.contains(t) || (s.Types.contains(integerType) && t == numberType && isInteger(v))
+		matched := s.Types.contains(t)
+		if !matched && s.Types.contains(integerType) && t == numberType {
+			vd.meter.Charge(numberSteps(v))
+			matched = isInteger(v)
+		}
 		if !matched {
 			if vd.boolResult {
 				// boolean mode drops the error kind, so we don't build it
@@ -134,7 +153,7 @@ func (vd *validator) validate() error {
 
 	// const --
 	if s.Const != nil {
-		ok, k := equals(v, *s.Const)
+		ok, k := equals(v, *s.Const, vd.meter)
 		if k != nil {
 			return vd.error(k)
 		} else if !ok {
@@ -150,8 +169,8 @@ func (vd *validator) validate() error {
 		matched := s.Enum.types.contains(typeOf(v))
 		if matched {
 			matched = false
-			for _, item := range s.Enum.candidates(v) {
-				ok, k := equals(v, item)
+			for _, item := range s.Enum.candidates(v, vd.meter) {
+				ok, k := equals(v, item, vd.meter)
 				if k != nil {
 					return vd.error(k)
 				} else if ok {
@@ -170,6 +189,7 @@ func (vd *validator) validate() error {
 
 	// format --
 	if s.Format != nil {
+		vd.meter.Charge(formatSteps(s.Format.Name, v))
 		var err error
 		if s.Format.Name == "regex" && vd.regexpEngine != nil {
 			err = vd.regexpEngine.validate(v)
@@ -261,6 +281,7 @@ func (vd *validator) objValidate(obj map[string]any) {
 
 	// dependencies --
 	for pname, dep := range s.Dependencies {
+		vd.meter.Charge(1)
 		if vd.stop() {
 			return
 		}
@@ -278,6 +299,7 @@ func (vd *validator) objValidate(obj map[string]any) {
 
 	var additionalPros []string
 	for pname, pvalue := range obj {
+		vd.meter.Charge(memberSteps + int64(len(s.PatternProperties)))
 		if vd.stop() {
 			return
 		}
@@ -291,7 +313,7 @@ func (vd *validator) objValidate(obj map[string]any) {
 
 		// patternProperties --
 		for regex, sch := range s.PatternProperties {
-			if regex.MatchString(pname) {
+			if vd.matchString(regex, pname) {
 				evaluated = true
 				vd.addErr(vd.validateVal(sch, pvalue, pname, false))
 			}
@@ -324,6 +346,7 @@ func (vd *validator) objValidate(obj map[string]any) {
 	// propertyNames --
 	if s.PropertyNames != nil {
 		for pname := range obj {
+			vd.meter.Charge(memberSteps)
 			if vd.stop() {
 				return
 			}
@@ -333,7 +356,7 @@ func (vd *validator) objValidate(obj map[string]any) {
 				meta = res.dialect.getSchema(vd.assertVocabs, vd.vocabularies)
 				sch = meta
 			}
-			if err := sch.validate(pname, vd.regexpEngine, meta, resources, vd.assertVocabs, vd.vocabularies, vd.maxErrors); err != nil {
+			if err := sch.validate(pname, vd.regexpEngine, meta, resources, vd.assertVocabs, vd.vocabularies, vd.maxErrors, vd.meter); err != nil {
 				verr := err.(*ValidationError)
 				verr.InstanceLocation = vd.instanceLocation()
 				verr.SchemaURL = s.PropertyNames.Location
@@ -349,6 +372,7 @@ func (vd *validator) objValidate(obj map[string]any) {
 
 	// dependentSchemas --
 	for pname, sch := range s.DependentSchemas {
+		vd.meter.Charge(1)
 		if vd.stop() {
 			return
 		}
@@ -359,6 +383,7 @@ func (vd *validator) objValidate(obj map[string]any) {
 
 	// dependentRequired --
 	for pname, reqd := range s.DependentRequired {
+		vd.meter.Charge(1)
 		if vd.stop() {
 			return
 		}
@@ -389,7 +414,7 @@ func (vd *validator) arrValidate(arr []any) {
 
 	// uniqueItems --
 	if s.UniqueItems && len(arr) > 1 {
-		i, j, k := duplicates(arr)
+		i, j, k := duplicates(arr, vd.meter)
 		if k != nil {
 			vd.addError(k)
 		} else if i != -1 {
@@ -517,6 +542,7 @@ func (vd *validator) strValidate(str string) {
 
 	strLen := -1
 	if s.MinLength != nil || s.MaxLength != nil {
+		vd.meter.Charge(bytesSteps(len(str)))
 		strLen = utf8.RuneCount([]byte(str))
 	}
 
@@ -536,7 +562,7 @@ func (vd *validator) strValidate(str string) {
 
 	// pattern --
 	if s.Pattern != nil {
-		if !s.Pattern.MatchString(str) {
+		if !vd.matchString(s.Pattern, str) {
 			vd.addError(&kind.Pattern{Got: str, Want: s.Pattern.String()})
 		}
 	}
@@ -551,6 +577,7 @@ func (vd *validator) strValidate(str string) {
 	var decoded []byte
 	var decodeErr error = nil
 	if s.ContentEncoding != nil {
+		vd.meter.Charge(encodingSteps(len(str)))
 		decoded, decodeErr = s.ContentEncoding.Decode(str)
 		if decodeErr != nil {
 			vd.addError(&kind.ContentEncoding{Want: s.ContentEncoding.Name, Err: decodeErr})
@@ -562,6 +589,7 @@ func (vd *validator) strValidate(str string) {
 		if decoded == nil {
 			decoded = []byte(str)
 		}
+		vd.meter.Charge(contentSteps(len(decoded)))
 		if s.ContentSchema == nil {
 			err = s.ContentMediaType.Validate(decoded)
 		} else {
@@ -587,7 +615,7 @@ func (vd *validator) strValidate(str string) {
 			meta = res.dialect.getSchema(vd.assertVocabs, vd.vocabularies)
 			sch = meta
 		}
-		if err = sch.validate(*deserialized, vd.regexpEngine, meta, resources, vd.assertVocabs, vd.vocabularies, vd.maxErrors); err != nil {
+		if err = sch.validate(*deserialized, vd.regexpEngine, meta, resources, vd.assertVocabs, vd.vocabularies, vd.maxErrors, vd.meter); err != nil {
 			verr := err.(*ValidationError)
 			verr.InstanceLocation = vd.instanceLocation()
 			verr.SchemaURL = s.Location
@@ -605,6 +633,7 @@ func (vd *validator) numValidate(v any) {
 		s.MultipleOf == nil {
 		return
 	}
+	vd.meter.Charge(numberSteps(v))
 	num, ok := parseNumber(v)
 	if !ok {
 		vd.addError(&kind.LargeNumber{Value: v})
@@ -615,33 +644,44 @@ func (vd *validator) numValidate(v any) {
 		// We build the value only in detailed mode, because the exact value of
 		// 1e999999 takes ~15 ms, and boolean mode drops error kinds.
 		if gotRat == nil && !vd.boolResult {
-			gotRat = num.rat()
+			if vd.meter == nil {
+				gotRat = num.rat()
+			} else {
+				vd.meter.Charge(num.roundedRatSteps())
+				gotRat = num.roundedRat()
+			}
 		}
 		return gotRat
 	}
 
+	cmpBound := func(bound *big.Rat, bd decBound) int {
+		vd.meter.Charge(num.cmpBoundSteps(bound, bd))
+		return num.cmpBound(bound, bd)
+	}
+
 	// minimum --
-	if s.Minimum != nil && num.cmpBound(s.Minimum, s.minD) < 0 {
+	if s.Minimum != nil && cmpBound(s.Minimum, s.minD) < 0 {
 		vd.addError(&kind.Minimum{Got: got(), Want: s.Minimum})
 	}
 
 	// maximum --
-	if s.Maximum != nil && num.cmpBound(s.Maximum, s.maxD) > 0 {
+	if s.Maximum != nil && cmpBound(s.Maximum, s.maxD) > 0 {
 		vd.addError(&kind.Maximum{Got: got(), Want: s.Maximum})
 	}
 
 	// exclusiveMinimum
-	if s.ExclusiveMinimum != nil && num.cmpBound(s.ExclusiveMinimum, s.exMinD) <= 0 {
+	if s.ExclusiveMinimum != nil && cmpBound(s.ExclusiveMinimum, s.exMinD) <= 0 {
 		vd.addError(&kind.ExclusiveMinimum{Got: got(), Want: s.ExclusiveMinimum})
 	}
 
 	// exclusiveMaximum
-	if s.ExclusiveMaximum != nil && num.cmpBound(s.ExclusiveMaximum, s.exMaxD) >= 0 {
+	if s.ExclusiveMaximum != nil && cmpBound(s.ExclusiveMaximum, s.exMaxD) >= 0 {
 		vd.addError(&kind.ExclusiveMaximum{Got: got(), Want: s.ExclusiveMaximum})
 	}
 
 	// multipleOf
 	if s.MultipleOf != nil {
+		vd.meter.Charge(num.multipleOfSteps(s.MultipleOf))
 		if !num.multipleOf(s.MultipleOf) {
 			vd.addError(&kind.MultipleOf{Got: got(), Want: s.MultipleOf})
 		}
@@ -746,6 +786,7 @@ func (vd *validator) unevalValidate() {
 	if obj, ok := vd.v.(map[string]any); ok && s.UnevaluatedProperties != nil {
 		if ev := vd.ev; !ev.allProps {
 			for pname, pvalue := range obj {
+				vd.meter.Charge(memberSteps)
 				if vd.stop() {
 					return
 				}
@@ -761,6 +802,7 @@ func (vd *validator) unevalValidate() {
 	if arr, ok := vd.v.([]any); ok && s.UnevaluatedItems != nil {
 		if ev := vd.ev; !ev.allItems {
 			for i := ev.prefix; i < len(arr); i++ {
+				vd.meter.Charge(1)
 				if vd.stop() {
 					return
 				}
@@ -777,6 +819,7 @@ func (vd *validator) unevalValidate() {
 // may keep its ValidatorContext, and a context of vd itself would move every
 // validator to the heap.
 func (vd *validator) extValidate(v any) {
+	vd.meter.Charge(int64(vd.scp.depth()))
 	cp := new(validator)
 	*cp = *vd
 	cp.scp = heapScope(vd.scp)
@@ -802,6 +845,7 @@ func (vd *validator) validateSelf(sch *Schema, refKw string, boolResult bool) er
 		boolResult:   vd.boolResult || boolResult,
 		maxErrors:    vd.maxErrors,
 		boolErr:      vd.boolErr,
+		meter:        vd.meter,
 		regexpEngine: vd.regexpEngine,
 		meta:         vd.meta,
 		resources:    vd.resources,
@@ -815,6 +859,7 @@ func (vd *validator) validateSelf(sch *Schema, refKw string, boolResult bool) er
 		subvd.ev = newEvalState(vd.v, subvd.sch)
 		err := subvd.validate()
 		if err == nil && !vd.ev.done(vd.v) {
+			vd.meter.Charge(int64(len(subvd.ev.propLog) + len(subvd.ev.itemLog)))
 			vd.ev.merge(subvd.ev, vd.v)
 		}
 		return err
@@ -823,6 +868,7 @@ func (vd *validator) validateSelf(sch *Schema, refKw string, boolResult bool) er
 		mark := vd.ev.mark()
 		err := subvd.validate()
 		if err != nil {
+			vd.meter.Charge(vd.ev.logSince(mark))
 			// annotations of a failed subschema are dropped
 			vd.ev.rollback(mark)
 		}
@@ -838,6 +884,7 @@ func (vd *validator) childLoc(tokens ...string) []string {
 	if cap(vd.vloc)-len(vd.vloc) < len(tokens) {
 		// We grow vd.vloc once for all children, otherwise each child appended
 		// to a full vd.vloc copies it, and n items at depth d cost n*d.
+		vd.meter.Charge(int64(len(vd.vloc)))
 		vd.vloc = slices.Grow(vd.vloc, len(vd.vloc)+len(tokens))
 	}
 	return append(vd.vloc, tokens...)
@@ -857,6 +904,7 @@ func (vd *validator) validateVal(sch *Schema, v any, vtok string, boolResult boo
 		boolResult:   vd.boolResult || boolResult,
 		maxErrors:    vd.maxErrors,
 		boolErr:      vd.boolErr,
+		meter:        vd.meter,
 		regexpEngine: vd.regexpEngine,
 		meta:         vd.meta,
 		resources:    vd.resources,
@@ -882,6 +930,7 @@ func (vd *validator) validateValue(sch *Schema, v any, vpath []string) error {
 		boolResult:   vd.boolResult,
 		maxErrors:    vd.maxErrors,
 		boolErr:      vd.boolErr,
+		meter:        vd.meter,
 		regexpEngine: vd.regexpEngine,
 		meta:         vd.meta,
 		resources:    vd.resources,
@@ -905,6 +954,12 @@ func (vd *validator) metaResource(sch *Schema) *resource {
 		}
 		return vd.resources[""]
 	}
+	// escaping copies every byte of every token
+	ptrBytes := len(vd.vloc)
+	for _, tok := range vd.vloc {
+		ptrBytes += len(tok)
+	}
+	vd.meter.Charge(int64(ptrBytes)/8 + 1)
 	var ptr strings.Builder
 	for _, tok := range vd.vloc {
 		ptr.WriteByte('/')
@@ -947,6 +1002,7 @@ func (vd *validator) resolveRecursiveAnchor(fallback *Schema) *Schema {
 	sch := fallback
 	scp := vd.scp
 	for scp != nil {
+		vd.meter.Charge(1)
 		if scp.sch.resource.RecursiveAnchor {
 			sch = scp.sch
 		}
@@ -959,6 +1015,7 @@ func (vd *validator) resolveDynamicAnchor(name string, fallback *Schema) *Schema
 	sch := fallback
 	scp := vd.scp
 	for scp != nil {
+		vd.meter.Charge(1)
 		if dsch, ok := scp.sch.resource.dynamicAnchors[name]; ok {
 			sch = dsch
 		}
@@ -993,6 +1050,7 @@ func (vd *validator) validateRefs() {
 // error helpers --
 
 func (vd *validator) instanceLocation() []string {
+	vd.meter.Charge(int64(len(vd.vloc)))
 	return slices.Clone(vd.vloc)
 }
 
@@ -1000,6 +1058,7 @@ func (vd *validator) error(kind ErrorKind) *ValidationError {
 	if vd.boolResult {
 		return vd.boolErr
 	}
+	vd.meter.Charge(visitSteps)
 	return &ValidationError{
 		SchemaURL:        vd.sch.Location,
 		InstanceLocation: vd.instanceLocation(),
@@ -1048,6 +1107,7 @@ func (vd *validator) addErrors(errors []*ValidationError, kind ErrorKind) {
 }
 
 func (vd *validator) findMissing(obj map[string]any, reqd []string) []string {
+	vd.meter.Charge(int64(len(reqd)))
 	var missing []string
 	for _, pname := range reqd {
 		if _, ok := obj[pname]; !ok {
@@ -1105,18 +1165,31 @@ func heapScope(sc *scope) *scope {
 	return head
 }
 
-func (sc *scope) checkCycle() *scope {
+// checkCycle returns the scope that validates the same value with the same
+// schema, if any, and the number of scopes it walked.
+func (sc *scope) checkCycle() (*scope, int) {
+	walked := 0
 	scp := sc.parent
 	for scp != nil {
+		walked++
 		if scp.vid != sc.vid {
 			break
 		}
 		if scp.sch == sc.sch {
-			return scp
+			return scp, walked
 		}
 		scp = scp.parent
 	}
-	return nil
+	return nil, walked
+}
+
+// depth returns the length of the scope chain.
+func (sc *scope) depth() int {
+	n := 0
+	for ; sc != nil; sc = sc.parent {
+		n++
+	}
+	return n
 }
 
 func (sc *scope) kwLoc() string {
@@ -1196,6 +1269,11 @@ func (e *evalState) done(v any) bool {
 
 func (e *evalState) mark() evalMark {
 	return evalMark{len(e.propLog), len(e.itemLog), e.prefix, e.allProps, e.allItems}
+}
+
+// logSince returns the number of annotations added after m.
+func (e *evalState) logSince(m evalMark) int64 {
+	return int64(len(e.propLog) - m.nProps + len(e.itemLog) - m.nItems)
 }
 
 func (e *evalState) rollback(m evalMark) {
