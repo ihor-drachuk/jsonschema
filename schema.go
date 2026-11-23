@@ -19,6 +19,7 @@ package jsonschema
 import (
 	"encoding/json"
 	"fmt"
+	"hash/maphash"
 	"math"
 	"math/big"
 )
@@ -262,6 +263,11 @@ func (tt Types) String() string {
 type Enum struct {
 	Values []any
 	types  Types
+
+	// Values by hash, nil for short enums and when an item cannot be hashed
+	seed    maphash.Seed
+	index   map[uint64][]any
+	indexed []any // Values when the index was built
 }
 
 func newEnum(arr []any) *Enum {
@@ -269,7 +275,41 @@ func newEnum(arr []any) *Enum {
 	for _, item := range arr {
 		types.add(typeOf(item))
 	}
-	return &Enum{arr, types}
+	e := &Enum{Values: arr, types: types}
+	// like duplicates, a linear scan is cheaper for up to 20 values
+	if len(arr) > 20 {
+		e.seed = maphash.MakeSeed()
+		e.index = map[uint64][]any{}
+		var h maphash.Hash
+		h.SetSeed(e.seed)
+		for _, item := range arr {
+			h.Reset()
+			if writeHash(item, &h) != nil {
+				e.index = nil
+				break
+			}
+			sum := h.Sum64()
+			e.index[sum] = append(e.index[sum], item)
+		}
+		e.indexed = arr
+	}
+	return e
+}
+
+// candidates returns the values that v may be equal to: all Values when the
+// index cannot be used, because Values got another length or backing array
+// after compile, or v cannot be hashed. An element changed in place is not
+// detected.
+func (e *Enum) candidates(v any) []any {
+	if e.index == nil || len(e.Values) != len(e.indexed) || &e.Values[0] != &e.indexed[0] {
+		return e.Values
+	}
+	var h maphash.Hash
+	h.SetSeed(e.seed)
+	if writeHash(v, &h) != nil {
+		return e.Values
+	}
+	return e.index[h.Sum64()]
 }
 
 // --
