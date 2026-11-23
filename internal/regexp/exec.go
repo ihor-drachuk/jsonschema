@@ -8,6 +8,8 @@ import (
 	"io"
 	"regexp/syntax"
 	"sync"
+
+	"github.com/santhosh-tekuri/jsonschema/v6/internal/steps"
 )
 
 // A queue is a 'sparse array' holding pending threads of execution.
@@ -42,6 +44,7 @@ type machine struct {
 	pool     []*thread    // pool of available threads
 	matched  bool         // whether a match was found
 	matchcap []int        // capture information for the match
+	meter    *steps.Meter // charged per input position; nil: no budget
 
 	inputs inputs
 }
@@ -222,6 +225,8 @@ func (m *machine) match(i input, pos int) bool {
 			m.add(runq, uint32(m.p.Start), pos, m.matchcap, &flag, nil)
 		}
 		flag = newLazyFlag(r, r1)
+		// one step per thread run at this position
+		m.meter.Charge(int64(len(runq.dense)) + 1)
 		m.step(runq, nextq, pos, pos+width, r, &flag)
 		if width == 0 {
 			break
@@ -394,7 +399,7 @@ func freeOnePassMachine(m *onePassMachine) {
 }
 
 // doOnePass implements r.find using the one-pass execution engine.
-func (re *Regexp) doOnePass(ir io.RuneReader, ib []byte, is string, pos, ncap int, dstCap []int) []int {
+func (re *Regexp) doOnePass(ir io.RuneReader, ib []byte, is string, pos, ncap int, dstCap []int, meter *steps.Meter) []int {
 	startCond := re.cond
 	if startCond == ^syntax.EmptyOp(0) { // impossible
 		return nil
@@ -442,6 +447,7 @@ func (re *Regexp) doOnePass(ir io.RuneReader, ib []byte, is string, pos, ncap in
 		pc = int(re.prefixEnd)
 	}
 	for {
+		meter.Charge(1)
 		inst = &re.onepass.Inst[pc]
 		pc = int(inst.Out)
 		switch inst.Op {
@@ -519,27 +525,41 @@ func (re *Regexp) doMatch(r io.RuneReader, b []byte, s string) bool {
 //
 // nil is returned if no matches are found and non-nil if matches are found.
 func (re *Regexp) find(r io.RuneReader, b []byte, s string, pos int, ncap int, dstCap []int) []int {
+	return re.findMeter(r, b, s, pos, ncap, dstCap, nil)
+}
+
+// findMeter is find that charges meter for its work, so that it panics in
+// meter.Charge once the meter is exhausted. A nil meter has no budget.
+func (re *Regexp) findMeter(r io.RuneReader, b []byte, s string, pos int, ncap int, dstCap []int, meter *steps.Meter) []int {
 	if dstCap == nil {
 		// Make sure 'return dstCap' is non-nil.
 		dstCap = arrayNoInts[:0:0]
 	}
+
+	// one step per call, and 1 per 64 bytes for the scans of the NFA for a
+	// literal prefix, which read the input at most once. The backtracker
+	// charges each position it starts from.
+	meter.Charge(int64(len(b)+len(s))/64 + 1)
 
 	if r == nil && len(b)+len(s) < re.minInputLen {
 		return nil
 	}
 
 	if re.onepass != nil {
-		return re.doOnePass(r, b, s, pos, ncap, dstCap)
+		return re.doOnePass(r, b, s, pos, ncap, dstCap, meter)
 	}
 	if r == nil && len(b)+len(s) < re.maxBitStateLen {
-		return re.backtrack(b, s, pos, ncap, dstCap)
+		return re.backtrack(b, s, pos, ncap, dstCap, meter)
 	}
 
 	m := re.get()
 	i, _ := m.inputs.init(r, b, s)
 
 	m.init(ncap)
-	if !m.match(i, pos) {
+	m.meter = meter
+	matched := m.match(i, pos)
+	m.meter = nil
+	if !matched {
 		re.put(m)
 		return nil
 	}
@@ -547,6 +567,12 @@ func (re *Regexp) find(r io.RuneReader, b []byte, s string, pos int, ncap int, d
 	dstCap = append(dstCap, m.matchcap...)
 	re.put(m)
 	return dstCap
+}
+
+// MatchStringMeter is MatchString that charges meter for its work. Once the
+// meter is exhausted it panics, as steps.Meter.Charge does.
+func (re *Regexp) MatchStringMeter(s string, meter *steps.Meter) bool {
+	return re.findMeter(nil, nil, s, 0, 0, nil, meter) != nil
 }
 
 // arrayNoInts is returned by find match if nil dstCap is passed

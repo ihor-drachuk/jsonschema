@@ -17,6 +17,8 @@ package regexp
 import (
 	"regexp/syntax"
 	"sync"
+
+	"github.com/santhosh-tekuri/jsonschema/v6/internal/steps"
 )
 
 // A job is an entry on the backtracker's job stack. It holds
@@ -40,6 +42,7 @@ type bitState struct {
 	matchcap []int
 	jobs     []job
 	visited  []uint32
+	meter    *steps.Meter // charged per instruction run; nil: no budget
 
 	inputs inputs
 }
@@ -55,6 +58,7 @@ func newBitState() *bitState {
 }
 
 func freeBitState(b *bitState) {
+	b.meter = nil
 	b.inputs.clear()
 	bitStatePool.Put(b)
 }
@@ -160,6 +164,7 @@ func (re *Regexp) tryBacktrack(b *bitState, i input, pc uint32, pos int) bool {
 			continue
 		}
 	Skip:
+		b.meter.Charge(1)
 
 		inst := &re.prog.Inst[pc]
 
@@ -302,7 +307,7 @@ func (re *Regexp) tryBacktrack(b *bitState, i input, pc uint32, pos int) bool {
 }
 
 // backtrack runs a backtracking search of prog on the input starting at pos.
-func (re *Regexp) backtrack(ib []byte, is string, pos int, ncap int, dstCap []int) []int {
+func (re *Regexp) backtrack(ib []byte, is string, pos int, ncap int, dstCap []int, meter *steps.Meter) []int {
 	startCond := re.cond
 	if startCond == ^syntax.EmptyOp(0) { // impossible
 		return nil
@@ -314,6 +319,9 @@ func (re *Regexp) backtrack(ib []byte, is string, pos int, ncap int, dstCap []in
 
 	b := newBitState()
 	i, end := b.inputs.init(nil, ib, is)
+	// reset clears a bit per instruction and input position, 2048 of them per step
+	meter.Charge(int64(len(re.prog.Inst)*(end+1))/2048 + 1)
+	b.meter = meter
 	b.reset(re.prog, end, ncap)
 
 	// Anchored search must start at the beginning of the input
@@ -352,6 +360,7 @@ func (re *Regexp) backtrack(ib []byte, is string, pos int, ncap int, dstCap []in
 				// Match must be leftmost; done.
 				goto Match
 			}
+			b.meter.Charge(1)
 			_, width = i.step(pos)
 		}
 		freeBitState(b)
