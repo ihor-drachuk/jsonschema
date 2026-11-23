@@ -112,6 +112,11 @@ func testFile(t *testing.T, suite, fpath string, draft *jsonschema.Draft) {
 			if got := boolSch.Validate(test.Data) == nil; got != test.Valid {
 				t.Fatalf("        boolean mode: valid: got %v, want %v", got, test.Valid)
 			}
+			for _, maxErrors := range []int{1, 2, 3, 10} {
+				if got := sch.ValidateMax(test.Data, maxErrors) == nil; got != test.Valid {
+					t.Fatalf("        ValidateMax(%d): valid: got %v, want %v", maxErrors, got, test.Valid)
+				}
+			}
 			if err != nil && !test.Valid && len(test.Errors) > 0 {
 				got := fmt.Sprintf("%#v", err)
 				for _, want := range test.Errors {
