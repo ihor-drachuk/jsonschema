@@ -3,6 +3,8 @@ package jsonschema
 import (
 	"fmt"
 	"strings"
+
+	"github.com/santhosh-tekuri/jsonschema/v6/internal/steps"
 )
 
 type roots struct {
@@ -12,6 +14,7 @@ type roots struct {
 	regexpEngine RegexpEngine
 	vocabularies map[string]*Vocabulary
 	assertVocabs bool
+	meter        *steps.Meter // step budget of the running CompileBudget; nil: no budget
 }
 
 func newRoots() *roots {
@@ -79,6 +82,9 @@ func (rr *roots) collectResources(r *root, sch any, base url, schPtr jsonPointer
 }
 
 func (rr *roots) _collectResources(r *root, sch any, base url, schPtr jsonPointer, fallback dialect) error {
+	// the loops below walk every resource of r, and the pointers of the
+	// subschemas are built from schPtr
+	rr.meter.Charge(visitSteps + int64(len(r.resources)) + int64(len(schPtr))/8)
 	obj, ok := sch.(map[string]any)
 	if !ok {
 		if schPtr.isEmpty() {
@@ -237,7 +243,13 @@ func (rr *roots) addSubschema(r *root, ptr jsonPointer) error {
 func (rr *roots) validate(r *root, v any, ptr jsonPointer) error {
 	dialect := r.resource(ptr).dialect
 	meta := dialect.getSchema(rr.assertVocabs, rr.vocabularies)
-	if err := meta.validate(v, rr.regexpEngine, meta, r.resources, rr.assertVocabs, rr.vocabularies, runOpts{}); err != nil {
+	run := runOpts{meter: rr.meter}
+	if rr.meter != nil {
+		// We limit the errors under a budget, otherwise an invalid schema of
+		// 64 KiB, such as {"type":[1,1,...]}, keeps 20 MB of them.
+		run.limit = &errorLimit{maxLeaves: compileMaxLeaves}
+	}
+	if err := meta.validate(v, rr.regexpEngine, meta, r.resources, rr.assertVocabs, rr.vocabularies, run); err != nil {
 		up := urlPtr{r.url, ptr}
 		return &SchemaValidationError{URL: up.String(), Err: err}
 	}

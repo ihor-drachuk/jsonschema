@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/santhosh-tekuri/jsonschema/v6/internal/regexp"
+	"github.com/santhosh-tekuri/jsonschema/v6/internal/steps"
 )
 
 // Compiler compiles json schema into *Schema.
@@ -188,6 +189,34 @@ func (c *Compiler) Compile(loc string) (*Schema, error) {
 	return c.doCompile(up)
 }
 
+// compileMaxLeaves is the number of leaf errors that CompileBudget keeps of
+// the check of a schema against its metaschema.
+const compileMaxLeaves = 32
+
+// CompileBudget is like Compile, but spends at most budget steps on loading
+// and checking the schema against its metaschema and on compiling it, as
+// ValidBudget does on validation. When the budget runs out, or budget <= 0,
+// it returns a *BudgetError, and the schemas it was compiling are dropped,
+// so that the Compiler can still be used. Loading a resource with the
+// Compiler's URLLoader is not charged. The error of a schema that its
+// metaschema rejects keeps at most 32 leaf errors.
+func (c *Compiler) CompileBudget(loc string, budget int64) (*Schema, error) {
+	if budget <= 0 {
+		return nil, &BudgetError{Budget: budget}
+	}
+	meter := steps.New(budget)
+	c.roots.meter = meter
+	defer func() { c.roots.meter = nil }()
+	var sch *Schema
+	var err error
+	// the roots and the schemas of c are stored only after they are complete,
+	// so that a panic of the exhausted meter leaves c usable
+	if !meter.Run(func() { sch, err = c.Compile(loc) }) {
+		return nil, &BudgetError{Budget: budget, Spent: meter.Spent()}
+	}
+	return sch, err
+}
+
 func (c *Compiler) doCompile(up urlPtr) (*Schema, error) {
 	q := &queue{}
 	compiled := 0
@@ -195,6 +224,9 @@ func (c *Compiler) doCompile(up urlPtr) (*Schema, error) {
 	c.enqueue(q, up)
 	for q.len() > compiled {
 		sch := q.at(compiled)
+		// enqueue looks the schema up in q, and the locations of its subschemas
+		// are built from its own location
+		c.roots.meter.Charge(visitSteps + int64(q.len()) + int64(len(sch.Location))/8)
 		if err := c.roots.ensureSubschema(sch.up); err != nil {
 			return nil, err
 		}

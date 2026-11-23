@@ -272,7 +272,7 @@ type Enum struct {
 	indexed []any // Values when the index was built
 }
 
-func newEnum(arr []any) *Enum {
+func newEnum(arr []any, meter *steps.Meter) *Enum {
 	var types Types
 	for _, item := range arr {
 		types.add(typeOf(item))
@@ -286,7 +286,8 @@ func newEnum(arr []any) *Enum {
 		h.SetSeed(e.seed)
 		for _, item := range arr {
 			h.Reset()
-			if writeHash(item, &h, nil) != nil {
+			meter.Charge(hashInsertSteps)
+			if writeHash(item, &h, meter) != nil {
 				e.index = nil
 				break
 			}

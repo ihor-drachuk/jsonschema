@@ -117,7 +117,7 @@ func (c *objCompiler) compileDraft4(s *Schema) error {
 		if m := c.enqueueMap("patternProperties"); m != nil {
 			s.PatternProperties = map[Regexp]*Schema{}
 			for pname, sch := range m {
-				re, err := c.c.roots.regexpEngine(pname)
+				re, err := c.compileRegexp(pname)
 				if err != nil {
 					return &InvalidRegexError{c.up.format("patternProperties"), pname, err}
 				}
@@ -144,7 +144,7 @@ func (c *objCompiler) compileDraft4(s *Schema) error {
 			s.Types = newTypes(t)
 		}
 		if arr := c.arrVal("enum"); arr != nil {
-			s.Enum = newEnum(arr)
+			s.Enum = newEnum(arr, c.c.roots.meter)
 		}
 		s.MultipleOf = c.numVal("multipleOf")
 		s.Maximum = c.numVal("maximum")
@@ -165,7 +165,7 @@ func (c *objCompiler) compileDraft4(s *Schema) error {
 		s.MinLength = c.intVal("minLength")
 		s.MaxLength = c.intVal("maxLength")
 		if pat := c.strVal("pattern"); pat != nil {
-			s.Pattern, err = c.c.roots.regexpEngine(*pat)
+			s.Pattern, err = c.compileRegexp(*pat)
 			if err != nil {
 				return &InvalidRegexError{c.up.format("pattern"), *pat, err}
 			}
@@ -482,6 +482,13 @@ func (c *objCompiler) string(pname string) string {
 	return ""
 }
 
+// compileRegexp compiles pat with the regexp engine of the compiler, charged
+// like the regex format.
+func (c *objCompiler) compileRegexp(pat string) (Regexp, error) {
+	c.c.roots.meter.Charge(formatSteps("regex", pat))
+	return c.c.roots.regexpEngine(pat)
+}
+
 func (c *objCompiler) numVal(pname string) *big.Rat {
 	v, ok := c.obj[pname]
 	if !ok {
@@ -489,6 +496,10 @@ func (c *objCompiler) numVal(pname string) *big.Rat {
 	}
 	switch v.(type) {
 	case json.Number, float32, float64, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+		// SetString builds the exact value, whose cost grows with the exponent
+		if x, ok := parseNumber(v); ok {
+			c.c.roots.meter.Charge(numberSteps(v) + x.ratSteps())
+		}
 		if n, ok := new(big.Rat).SetString(fmt.Sprint(v)); ok {
 			return n
 		}
