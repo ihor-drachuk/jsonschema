@@ -33,6 +33,9 @@ type Schema struct {
 	allItemsEvaluated bool
 	numItemsEvaluated int
 
+	// decimal forms of the number bounds
+	minD, maxD, exMinD, exMaxD decBound
+
 	DraftVersion int
 	Location     string
 

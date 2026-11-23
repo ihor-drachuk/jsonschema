@@ -526,36 +526,45 @@ func (vd *validator) numValidate(v any) {
 		s.MultipleOf == nil {
 		return
 	}
-	num, ok := new(big.Rat).SetString(fmt.Sprintf("%v", v))
+	num, ok := parseNumber(v)
 	if !ok {
 		vd.addError(&kind.LargeNumber{Value: v})
 		return
 	}
+	var gotRat *big.Rat
+	got := func() *big.Rat {
+		// We build the value only in detailed mode, because the exact value of
+		// 1e999999 takes ~15 ms, and boolean mode drops error kinds.
+		if gotRat == nil && !vd.boolResult {
+			gotRat = num.rat()
+		}
+		return gotRat
+	}
 
 	// minimum --
-	if s.Minimum != nil && num.Cmp(s.Minimum) < 0 {
-		vd.addError(&kind.Minimum{Got: num, Want: s.Minimum})
+	if s.Minimum != nil && num.cmpBound(s.Minimum, s.minD) < 0 {
+		vd.addError(&kind.Minimum{Got: got(), Want: s.Minimum})
 	}
 
 	// maximum --
-	if s.Maximum != nil && num.Cmp(s.Maximum) > 0 {
-		vd.addError(&kind.Maximum{Got: num, Want: s.Maximum})
+	if s.Maximum != nil && num.cmpBound(s.Maximum, s.maxD) > 0 {
+		vd.addError(&kind.Maximum{Got: got(), Want: s.Maximum})
 	}
 
 	// exclusiveMinimum
-	if s.ExclusiveMinimum != nil && num.Cmp(s.ExclusiveMinimum) <= 0 {
-		vd.addError(&kind.ExclusiveMinimum{Got: num, Want: s.ExclusiveMinimum})
+	if s.ExclusiveMinimum != nil && num.cmpBound(s.ExclusiveMinimum, s.exMinD) <= 0 {
+		vd.addError(&kind.ExclusiveMinimum{Got: got(), Want: s.ExclusiveMinimum})
 	}
 
 	// exclusiveMaximum
-	if s.ExclusiveMaximum != nil && num.Cmp(s.ExclusiveMaximum) >= 0 {
-		vd.addError(&kind.ExclusiveMaximum{Got: num, Want: s.ExclusiveMaximum})
+	if s.ExclusiveMaximum != nil && num.cmpBound(s.ExclusiveMaximum, s.exMaxD) >= 0 {
+		vd.addError(&kind.ExclusiveMaximum{Got: got(), Want: s.ExclusiveMaximum})
 	}
 
 	// multipleOf
 	if s.MultipleOf != nil {
-		if q := new(big.Rat).Quo(num, s.MultipleOf); !q.IsInt() {
-			vd.addError(&kind.MultipleOf{Got: num, Want: s.MultipleOf})
+		if !num.multipleOf(s.MultipleOf) {
+			vd.addError(&kind.MultipleOf{Got: got(), Want: s.MultipleOf})
 		}
 	}
 }

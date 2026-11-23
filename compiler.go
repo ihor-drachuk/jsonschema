@@ -242,6 +242,7 @@ func (c *Compiler) compileValue(v any, sch *Schema, r *root, q *queue) error {
 		if err := c.compileObject(v, sch, r, q); err != nil {
 			return err
 		}
+		sch.setDecBounds(v)
 	}
 
 	sch.allPropsEvaluated = sch.AdditionalProperties != nil
