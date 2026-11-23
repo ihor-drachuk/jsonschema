@@ -2,8 +2,9 @@ package jsonschema
 
 import (
 	"fmt"
-	"regexp"
 	"slices"
+
+	"github.com/santhosh-tekuri/jsonschema/v6/internal/regexp"
 )
 
 // Compiler compiles json schema into *Schema.
@@ -139,8 +140,8 @@ func (c *Compiler) UseLoader(loader URLLoader) {
 }
 
 // UseRegexpEngine changes the regexp-engine used.
-// By default it uses regexp package from go standard
-// library.
+// By default it uses a copy of regexp package from go standard
+// library, whose matches can be charged to a step budget.
 //
 // NOTE: must be called before compiling any schemas.
 func (c *Compiler) UseRegexpEngine(engine RegexpEngine) {
