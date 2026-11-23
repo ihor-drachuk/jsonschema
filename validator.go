@@ -22,8 +22,10 @@ func (sch *Schema) validate(v any, regexpEngine RegexpEngine, meta *Schema, reso
 		vloc:         make([]string, 0, 8),
 		sch:          sch,
 		scp:          &scope{sch, "", 0, nil},
+		ss:           &scopeStack{s: make([]scope, 0, 8)},
 		ev:           newEvalState(v, sch),
 		errors:       nil,
+		boolErr:      &ValidationError{},
 		boolResult:   false,
 		regexpEngine: regexpEngine,
 		meta:         meta,
@@ -55,9 +57,11 @@ type validator struct {
 	vloc         []string
 	sch          *Schema
 	scp          *scope
+	ss           *scopeStack
 	ev           *evalState // nil when no unevaluated* keyword needs annotations of v
 	errors       []*ValidationError
-	boolResult   bool // is interested to know valid or not (but not actuall error)
+	boolErr      *ValidationError // returned by failed checks of boolean mode, one per validation
+	boolResult   bool             // is interested to know valid or not (but not actuall error)
 	regexpEngine RegexpEngine
 
 	// meta validation
@@ -89,6 +93,10 @@ func (vd *validator) validate() error {
 
 	// check cycle --
 	if scp := vd.scp.checkCycle(); scp != nil {
+		if vd.boolResult {
+			// boolean mode drops the error kind, so we don't build its locations
+			return vd.boolErr
+		}
 		return vd.error(&kind.RefCycle{
 			URL:              s.Location,
 			KeywordLocation1: vd.scp.kwLoc(),
@@ -105,6 +113,10 @@ func (vd *validator) validate() error {
 	if s.Types != nil && !s.Types.IsEmpty() {
 		matched := s.Types.contains(t) || (s.Types.contains(integerType) && t == numberType && isInteger(v))
 		if !matched {
+			if vd.boolResult {
+				// boolean mode drops the error kind, so we don't build it
+				return vd.boolErr
+			}
 			return vd.error(&kind.Type{Got: t.String(), Want: s.Types.ToStrings()})
 		}
 	}
@@ -115,6 +127,9 @@ func (vd *validator) validate() error {
 		if k != nil {
 			return vd.error(k)
 		} else if !ok {
+			if vd.boolResult {
+				return vd.boolErr
+			}
 			return vd.error(&kind.Const{Got: v, Want: *s.Const})
 		}
 	}
@@ -135,6 +150,9 @@ func (vd *validator) validate() error {
 			}
 		}
 		if !matched {
+			if vd.boolResult {
+				return vd.boolErr
+			}
 			return vd.error(&kind.Enum{Got: v, Want: s.Enum.Values})
 		}
 	}
@@ -181,8 +199,8 @@ func (vd *validator) validate() error {
 		}
 		vd.condValidate()
 
-		for _, ext := range s.Extensions {
-			ext.Validate(&ValidatorContext{vd}, v)
+		if len(s.Extensions) > 0 {
+			vd.extValidate(v)
 		}
 
 		if s.DraftVersion >= 2019 && !vd.stop() {
@@ -190,10 +208,10 @@ func (vd *validator) validate() error {
 		}
 	}
 
-	switch len(vd.errors) {
-	case 0:
+	switch {
+	case len(vd.errors) == 0:
 		return nil
-	case 1:
+	case len(vd.errors) == 1 || vd.boolResult:
 		return vd.errors[0]
 	default:
 		verr := vd.error(&kind.Group{})
@@ -738,17 +756,34 @@ func (vd *validator) unevalValidate() {
 	}
 }
 
+// extValidate runs the extensions on a heap copy of vd, because an extension
+// may keep its ValidatorContext, and a context of vd itself would move every
+// validator to the heap.
+func (vd *validator) extValidate(v any) {
+	cp := new(validator)
+	*cp = *vd
+	cp.scp = heapScope(vd.scp)
+	cp.ss = &scopeStack{}
+	for _, ext := range vd.sch.Extensions {
+		ext.Validate(&ValidatorContext{cp}, v)
+	}
+	vd.errors = cp.errors
+}
+
 // validation helpers --
 
 func (vd *validator) validateSelf(sch *Schema, refKw string, boolResult bool) error {
-	scp := vd.scp.child(sch, refKw, vd.scp.vid)
+	scp := vd.ss.push(scope{sch, refKw, vd.scp.vid, vd.scp})
+	defer vd.ss.pop()
 	subvd := validator{
 		v:            vd.v,
 		vloc:         vd.vloc,
 		sch:          sch,
 		scp:          scp,
+		ss:           vd.ss,
 		errors:       nil,
 		boolResult:   vd.boolResult || boolResult,
+		boolErr:      vd.boolErr,
 		regexpEngine: vd.regexpEngine,
 		meta:         vd.meta,
 		resources:    vd.resources,
@@ -779,16 +814,30 @@ func (vd *validator) validateSelf(sch *Schema, refKw string, boolResult bool) er
 	}
 }
 
+// childLoc returns the instance location of a value at tokens below the
+// value of vd.
+func (vd *validator) childLoc(tokens ...string) []string {
+	if cap(vd.vloc)-len(vd.vloc) < len(tokens) {
+		// We grow vd.vloc once for all children, otherwise each child appended
+		// to a full vd.vloc copies it, and n items at depth d cost n*d.
+		vd.vloc = slices.Grow(vd.vloc, len(vd.vloc)+len(tokens))
+	}
+	return append(vd.vloc, tokens...)
+}
+
 func (vd *validator) validateVal(sch *Schema, v any, vtok string, boolResult bool) error {
-	vloc := append(vd.vloc, vtok)
-	scp := vd.scp.child(sch, "", vd.scp.vid+1)
+	vloc := vd.childLoc(vtok)
+	scp := vd.ss.push(scope{sch, "", vd.scp.vid + 1, vd.scp})
+	defer vd.ss.pop()
 	subvd := validator{
 		v:            v,
 		vloc:         vloc,
 		sch:          sch,
 		scp:          scp,
+		ss:           vd.ss,
 		errors:       nil,
 		boolResult:   vd.boolResult || boolResult,
+		boolErr:      vd.boolErr,
 		regexpEngine: vd.regexpEngine,
 		meta:         vd.meta,
 		resources:    vd.resources,
@@ -801,15 +850,18 @@ func (vd *validator) validateVal(sch *Schema, v any, vtok string, boolResult boo
 }
 
 func (vd *validator) validateValue(sch *Schema, v any, vpath []string) error {
-	vloc := append(vd.vloc, vpath...)
-	scp := vd.scp.child(sch, "", vd.scp.vid+1)
+	vloc := vd.childLoc(vpath...)
+	scp := vd.ss.push(scope{sch, "", vd.scp.vid + 1, vd.scp})
+	defer vd.ss.pop()
 	subvd := validator{
 		v:            v,
 		vloc:         vloc,
 		sch:          sch,
 		scp:          scp,
+		ss:           vd.ss,
 		errors:       nil,
 		boolResult:   vd.boolResult,
+		boolErr:      vd.boolErr,
 		regexpEngine: vd.regexpEngine,
 		meta:         vd.meta,
 		resources:    vd.resources,
@@ -848,6 +900,9 @@ func (vd *validator) handleMeta() {
 func (vd *validator) validateRef(sch *Schema, kw string) error {
 	err := vd.validateSelf(sch, kw, false)
 	if err != nil {
+		if vd.boolResult {
+			return err
+		}
 		refErr := vd.error(&kind.Reference{Keyword: kw, URL: sch.Location})
 		verr := err.(*ValidationError)
 		if _, ok := verr.ErrorKind.(*kind.Group); ok {
@@ -915,7 +970,7 @@ func (vd *validator) instanceLocation() []string {
 
 func (vd *validator) error(kind ErrorKind) *ValidationError {
 	if vd.boolResult {
-		return &ValidationError{}
+		return vd.boolErr
 	}
 	return &ValidationError{
 		SchemaURL:        vd.sch.Location,
@@ -943,7 +998,9 @@ func (vd *validator) addError(kind ErrorKind) {
 
 func (vd *validator) addErrors(errors []*ValidationError, kind ErrorKind) {
 	err := vd.error(kind)
-	err.Causes = errors
+	if err != vd.boolErr {
+		err.Causes = errors
+	}
 	vd.errors = append(vd.errors, err)
 }
 
@@ -977,8 +1034,32 @@ type scope struct {
 	parent *scope
 }
 
-func (sc *scope) child(sch *Schema, refKeyword string, vid int) *scope {
-	return &scope{sch, refKeyword, vid, sc}
+// scopeStack hands out scope records in LIFO order without a heap allocation
+// per record. A record stays valid until its pop: when append grows the slice,
+// the records handed out stay in the old array, which is never written again.
+type scopeStack struct{ s []scope }
+
+func (st *scopeStack) push(sc scope) *scope {
+	st.s = append(st.s, sc)
+	return &st.s[len(st.s)-1]
+}
+
+func (st *scopeStack) pop() { st.s = st.s[:len(st.s)-1] }
+
+// heapScope copies a scope chain to the heap, for a holder that may keep it
+// after the records on the stack are popped.
+func heapScope(sc *scope) *scope {
+	var head, tail *scope
+	for ; sc != nil; sc = sc.parent {
+		n := &scope{sch: sc.sch, refKeyword: sc.refKeyword, vid: sc.vid}
+		if head == nil {
+			head = n
+		} else {
+			tail.parent = n
+		}
+		tail = n
+	}
+	return head
 }
 
 func (sc *scope) checkCycle() *scope {
