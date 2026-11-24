@@ -370,9 +370,10 @@ var metaTests = []MetaTest{
 var literalPrefixTests = []MetaTest{
 	// See golang.org/issue/11175.
 	// output is unused.
-	{`^0^0$`, ``, `0`, false},
+	// without the one-pass matcher an anchored regexp has no literal prefix
+	{`^0^0$`, ``, ``, false},
 	{`^0^`, ``, ``, false},
-	{`^0$`, ``, `0`, true},
+	{`^0$`, ``, ``, false},
 	{`$0^`, ``, ``, false},
 	{`$0$`, ``, ``, false},
 	{`^^0$$`, ``, ``, false},
@@ -560,21 +561,6 @@ func TestParseAndCompile(t *testing.T) {
 		if match := re.MatchString(s); match != tc.expMatch {
 			t.Errorf("%d: %q.MatchString(%q)=%t; expected=%t", i, re, s, match, tc.expMatch)
 		}
-	}
-}
-
-// Check that one-pass cutoff does trigger.
-func TestOnePassCutoff(t *testing.T) {
-	re, err := syntax.Parse(`^x{1,1000}y{1,1000}$`, syntax.Perl)
-	if err != nil {
-		t.Fatalf("parse: %v", err)
-	}
-	p, err := syntax.Compile(re.Simplify())
-	if err != nil {
-		t.Fatalf("compile: %v", err)
-	}
-	if compileOnePass(p) != nil {
-		t.Fatalf("makeOnePass succeeded; wanted nil")
 	}
 }
 

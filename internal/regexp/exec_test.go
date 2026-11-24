@@ -667,9 +667,6 @@ func BenchmarkMatch(b *testing.B) {
 func BenchmarkMatch_onepass_regex(b *testing.B) {
 	isRaceBuilder := false
 	r := MustCompile(`(?s)\A.*\z`)
-	if r.onepass == nil {
-		b.Fatalf("want onepass regex, but %q is not onepass", r)
-	}
 	for _, size := range benchSizes {
 		if (isRaceBuilder || testing.Short()) && size.n > 1<<10 {
 			continue

@@ -26,13 +26,9 @@ func TestMatchStringMeterEngines(t *testing.T) {
 		name, pat, text string
 		engine          func(re *Regexp, text string) bool
 	}{
-		{"onepass", `^(?:ab)*$`, long, func(re *Regexp, _ string) bool { return re.onepass != nil }},
-		{"backtrack", `(a|b)*c`, long[:1000], func(re *Regexp, text string) bool {
-			return re.onepass == nil && len(text) < re.maxBitStateLen
-		}},
-		{"nfa", `(a|b)*c`, long, func(re *Regexp, text string) bool {
-			return re.onepass == nil && len(text) >= re.maxBitStateLen
-		}},
+		{"backtrack", `(a|b)*c`, long[:1000], func(re *Regexp, text string) bool { return len(text) < re.maxBitStateLen }},
+		{"nfa", `(a|b)*c`, long, func(re *Regexp, text string) bool { return len(text) >= re.maxBitStateLen }},
+		{"anchored nfa", `^(?:ab)*$`, long, func(re *Regexp, text string) bool { return len(text) >= re.maxBitStateLen }},
 	}
 	for _, c := range cases {
 		re := MustCompile(c.pat)

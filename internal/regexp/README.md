@@ -8,6 +8,7 @@ Edits to the copied files:
 - `exec_test.go`: `testenv.Builder()` replaced with `false`, because `internal/testenv` is not importable here.
 - `example_test.go`: imports this package instead of `regexp`.
 - Files not copied: `testdata/testregex.c`.
-- `exec.go`: `find` calls the new `findMeter`, which charges a `steps.Meter`: 1 per call plus 1 per 64 bytes of input, and in the NFA 1 per thread run at each input position. `machine` has a `meter` field. `doOnePass` charges 1 per instruction. The new `MatchStringMeter` is `MatchString` with a meter.
+- `exec.go`: `find` calls the new `findMeter`, which charges a `steps.Meter`: 1 per call plus 1 per 64 bytes of input, and in the NFA 1 per thread run at each input position. `machine` has a `meter` field. The new `MatchStringMeter` is `MatchString` with a meter.
 - `backtrack.go`: `bitState` has a `meter` field. `backtrack` charges 1 per 2048 bits of the visited vector it clears and 1 per start position, and `tryBacktrack` 1 per instruction run.
-- `meter_test.go` is new.
+- `meter_test.go` and `memory_test.go` are new.
+- The one-pass matcher is removed: `onepass.go` and `onepass_test.go` are not copied, `Regexp` has no `onepass` and `prefixEnd` fields, `compile` does not build a one-pass program, and `find` does not run one. For an anchored regexp the one-pass program copies the table of a character class into every instruction that uses it, so that `^\pL{990}`, a pattern of 9 bytes, kept about 9 MB. Without it, anchored regexps run on the backtracker or the NFA, which keep one table per class. So `LiteralPrefix` of an anchored regexp is empty, as `TestLiteralPrefix` expects. `TestOnePassCutoff`, the one-pass check of `BenchmarkMatch_onepass_regex` and the mention of one-pass in the header of `backtrack.go` are removed.
