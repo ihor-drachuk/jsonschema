@@ -39,6 +39,9 @@ type Schema struct {
 	// decimal forms of the number bounds
 	minD, maxD, exMinD, exMaxD decBound
 
+	regexFormat *regexChecker // the check of format regex; nil for another format
+	patternSize *patternSize  // patterns of the call of Compile that compiled the schema
+
 	DraftVersion int
 	Location     string
 

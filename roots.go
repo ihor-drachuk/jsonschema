@@ -11,7 +11,8 @@ type roots struct {
 	defaultDraft *Draft
 	roots        map[url]*root
 	loader       defaultLoader
-	regexpEngine RegexpEngine
+	patterns     *patterns
+	patternRun   *patternRun // patterns of the running Compile; nil outside Compile
 	vocabularies map[string]*Vocabulary
 	assertVocabs bool
 	meter        *steps.Meter // step budget of the running CompileBudget; nil: no budget
@@ -25,7 +26,7 @@ func newRoots() *roots {
 			docs:   map[url]any{},
 			loader: FileLoader{},
 		},
-		regexpEngine: goRegexpCompile,
+		patterns:     &patterns{},
 		vocabularies: map[string]*Vocabulary{},
 	}
 }
@@ -240,7 +241,12 @@ func (rr *roots) addSubschema(r *root, ptr jsonPointer) error {
 	return nil
 }
 
-func (rr *roots) validate(r *root, v any, ptr jsonPointer) error {
+func (rr *roots) validate(r *root, v any, ptr jsonPointer) (err error) {
+	// the location of the string in the schema, encoded in the same way as the
+	// locations of keywords
+	defer recoverPatternLimit(&err, func(pointer string) string {
+		return (&urlPtr{r.url, ptr.concat(jsonPointer(pointer))}).String()
+	})
 	dialect := r.resource(ptr).dialect
 	meta := dialect.getSchema(rr.assertVocabs, rr.vocabularies)
 	run := runOpts{meter: rr.meter}
@@ -249,7 +255,8 @@ func (rr *roots) validate(r *root, v any, ptr jsonPointer) error {
 		// 64 KiB, such as {"type":[1,1,...]}, keeps 20 MB of them.
 		run.limit = &errorLimit{maxLeaves: compileMaxLeaves}
 	}
-	if err := meta.validate(v, rr.regexpEngine, meta, r.resources, rr.assertVocabs, rr.vocabularies, run); err != nil {
+	metaRegex := &regexChecker{patterns: rr.patterns, run: rr.patternRun}
+	if err := meta.validate(v, metaRegex, meta, r.resources, rr.assertVocabs, rr.vocabularies, run); err != nil {
 		up := urlPtr{r.url, ptr}
 		return &SchemaValidationError{URL: up.String(), Err: err}
 	}

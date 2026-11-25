@@ -2,6 +2,7 @@ package jsonschema
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"strconv"
@@ -117,9 +118,9 @@ func (c *objCompiler) compileDraft4(s *Schema) error {
 		if m := c.enqueueMap("patternProperties"); m != nil {
 			s.PatternProperties = map[Regexp]*Schema{}
 			for pname, sch := range m {
-				re, err := c.compileRegexp(pname)
+				re, err := c.compileRegexp(pname, "patternProperties")
 				if err != nil {
-					return &InvalidRegexError{c.up.format("patternProperties"), pname, err}
+					return err
 				}
 				s.PatternProperties[re] = sch
 			}
@@ -165,9 +166,9 @@ func (c *objCompiler) compileDraft4(s *Schema) error {
 		s.MinLength = c.intVal("minLength")
 		s.MaxLength = c.intVal("maxLength")
 		if pat := c.strVal("pattern"); pat != nil {
-			s.Pattern, err = c.compileRegexp(*pat)
+			s.Pattern, err = c.compileRegexp(*pat, "pattern")
 			if err != nil {
-				return &InvalidRegexError{c.up.format("pattern"), *pat, err}
+				return err
 			}
 		}
 
@@ -186,10 +187,12 @@ func (c *objCompiler) compileDraft4(s *Schema) error {
 	if c.assertFormat(s.DraftVersion) {
 		if f := c.strVal("format"); f != nil {
 			if *f == "regex" {
+				rc := &regexChecker{patterns: c.c.roots.patterns}
 				s.Format = &Format{
 					Name:     "regex",
-					Validate: c.c.roots.regexpEngine.validate,
+					Validate: func(v any) error { return rc.check(v, nil, nil) },
 				}
+				s.regexFormat = rc
 			} else {
 				s.Format = c.c.formats[*f]
 				if s.Format == nil {
@@ -482,11 +485,19 @@ func (c *objCompiler) string(pname string) string {
 	return ""
 }
 
-// compileRegexp compiles pat with the regexp engine of the compiler, charged
-// like the regex format.
-func (c *objCompiler) compileRegexp(pat string) (Regexp, error) {
-	c.c.roots.meter.Charge(formatSteps("regex", pat))
-	return c.c.roots.regexpEngine(pat)
+// compileRegexp compiles pat, the value or a name of keyword, as the
+// patterns of the compiler do. Its error is a *PatternLimitError or an
+// *InvalidRegexError.
+func (c *objCompiler) compileRegexp(pat, keyword string) (Regexp, error) {
+	re, err := c.c.roots.patterns.compile(pat, c.c.roots.meter, c.c.roots.patternRun)
+	if err == nil {
+		return re, nil
+	}
+	var lerr *PatternLimitError
+	if errors.As(err, &lerr) {
+		return nil, &PatternLimitError{Location: c.up.format(keyword), limits: lerr.limits}
+	}
+	return nil, &InvalidRegexError{c.up.format(keyword), pat, err}
 }
 
 func (c *objCompiler) numVal(pname string) *big.Rat {

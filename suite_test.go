@@ -13,6 +13,9 @@ import (
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
+// corePatternLimits are the limits of the service that vendors this fork.
+var corePatternLimits = jsonschema.PatternLimits{MaxInst: 1 << 16, MaxRunes: 1 << 20, MaxSchemaBytes: 4 << 20}
+
 var skip = []string{
 	"ecmascript-regex.json",
 	"zeroTerminatedFloats.json",
@@ -49,24 +52,34 @@ func testFile(t *testing.T, suite, fpath string, draft *jsonschema.Draft) {
 	for _, group := range groups {
 		t.Log(group.Description)
 
-		c := jsonschema.NewCompiler()
-		c.DefaultDraft(draft)
-		if optional {
-			c.AssertFormat()
-			c.AssertContent()
+		newCompiler := func() *jsonschema.Compiler {
+			c := jsonschema.NewCompiler()
+			c.DefaultDraft(draft)
+			if optional {
+				c.AssertFormat()
+				c.AssertContent()
+			}
+			c.UseLoader(jsonschema.SchemeURLLoader{
+				"file": jsonschema.FileLoader{},
+				"http": suiteRemotes(suite),
+			})
+			if err := c.AddResource(url, group.Schema); err != nil {
+				t.Fatalf("add resource failed: %v", err)
+			}
+			return c
 		}
-		loader := jsonschema.SchemeURLLoader{
-			"file": jsonschema.FileLoader{},
-			"http": suiteRemotes(suite),
-		}
-		c.UseLoader(loader)
-
-		if err := c.AddResource(url, group.Schema); err != nil {
-			t.Fatalf("add resource failed: %v", err)
-		}
+		c := newCompiler()
 		sch, err := c.Compile(url)
 		if err != nil {
 			t.Fatalf("schema compilation failed: %v", err)
+		}
+		// as a service compiles an untrusted schema: pattern limits and one
+		// meter for the schema
+		coreC := newCompiler()
+		coreC.UsePatternLimits(corePatternLimits)
+		coreSch, err := coreC.CompileBudget(url, jsonschema.NewMeter(128<<20))
+		if err != nil {
+			t.Fatalf("schema compilation under limits failed: %v", err)
 		}
 		// not-not runs the schema in boolean mode, where keyword checks build
 		// no errors
@@ -123,6 +136,14 @@ func testFile(t *testing.T, suite, fpath string, draft *jsonschema.Draft) {
 				if got := verr == nil; got != test.Valid {
 					t.Fatalf("        ValidateLimits(%+v): valid: got %v, want %v", lim, got, test.Valid)
 				}
+			}
+			// one meter for both passes of a value
+			m := jsonschema.NewMeter(128 << 20)
+			if got, err := coreSch.ValidBudget(test.Data, m); err != nil || got != test.Valid {
+				t.Fatalf("        under limits, ValidBudget: valid: got %v, %v, want %v", got, err, test.Valid)
+			}
+			if verr, err := coreSch.ValidateLimits(test.Data, m, jsonschema.Limits{MaxLeaves: 32}); err != nil || (verr == nil) != test.Valid {
+				t.Fatalf("        under limits, ValidateLimits: got %v, %v, want valid %v", verr, err, test.Valid)
 			}
 			for _, maxErrors := range []int{1, 2, 3, 10} {
 				if got := sch.ValidateMax(test.Data, maxErrors) == nil; got != test.Valid {

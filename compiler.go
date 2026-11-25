@@ -3,8 +3,6 @@ package jsonschema
 import (
 	"fmt"
 	"slices"
-
-	"github.com/santhosh-tekuri/jsonschema/v6/internal/regexp"
 )
 
 // Compiler compiles json schema into *Schema.
@@ -145,10 +143,7 @@ func (c *Compiler) UseLoader(loader URLLoader) {
 //
 // NOTE: must be called before compiling any schemas.
 func (c *Compiler) UseRegexpEngine(engine RegexpEngine) {
-	if engine == nil {
-		engine = goRegexpCompile
-	}
-	c.roots.regexpEngine = engine
+	c.roots.patterns = &patterns{engine: engine, limits: c.roots.patterns.limits}
 }
 
 func (c *Compiler) enqueue(q *queue, up urlPtr) *Schema {
@@ -177,6 +172,8 @@ func (c *Compiler) MustCompile(loc string) *Schema {
 
 // Compile compiles json-schema at given loc.
 func (c *Compiler) Compile(loc string) (*Schema, error) {
+	c.roots.patternRun = &patternRun{compiled: map[string]compiledPattern{}}
+	defer func() { c.roots.patternRun = nil }()
 	uf, err := absolute(loc)
 	if err != nil {
 		return nil, err
@@ -235,7 +232,10 @@ func (c *Compiler) doCompile(up urlPtr) (*Schema, error) {
 		}
 		compiled++
 	}
+	// a copy, so that the schemas do not keep the patterns of the call
+	size := c.roots.patternRun.size
 	for _, sch := range *q {
+		sch.patternSize = &size
 		c.schemas[sch.up] = sch
 	}
 	return c.schemas[up], nil
@@ -346,16 +346,3 @@ type Regexp interface {
 // if successful, a Regexp object that can be used to
 // match against text.
 type RegexpEngine func(string) (Regexp, error)
-
-func (re RegexpEngine) validate(v any) error {
-	s, ok := v.(string)
-	if !ok {
-		return nil
-	}
-	_, err := re(s)
-	return err
-}
-
-func goRegexpCompile(s string) (Regexp, error) {
-	return regexp.Compile(s)
-}

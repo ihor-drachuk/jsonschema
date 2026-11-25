@@ -277,7 +277,8 @@ func TestStepsPerUnit(t *testing.T) {
 		{"multipleOf per 18 digits", func(int) string { return `{"multipleOf":0.01}` }, func(k int) string { return strings.Repeat("123456789012345678", k) }, false, 4},
 		{"string length per 64 bytes", func(int) string { return `{"maxLength":1000000000}` }, str(strings.Repeat("a", 64)), false, 1},
 		{"format per byte", func(int) string { return `{"format":"json-pointer"}` }, str("/"), false, 1},
-		{"format regex per byte", func(int) string { return `{"format":"regex"}` }, str("a"), false, 1024},
+		// reading it, and compiling it in internal/regexp/syntax
+		{"format regex per byte", func(int) string { return `{"format":"regex"}` }, str("a"), false, 1 + 17},
 		{"content encoding per byte", func(int) string { return `{"contentEncoding":"base64"}` }, str("QUFB"), false, 4},
 		{"content media type per byte", func(int) string { return `{"contentMediaType":"application/json"}` }, str("0 "), false, 16},
 		// the member in two loops, the validation it starts, and its visit

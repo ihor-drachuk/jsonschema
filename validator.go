@@ -29,36 +29,51 @@ func (sch *Schema) ValidateMax(v any, maxErrors int) error {
 // runOpts are the settings of a validation that the validations it starts
 // for propertyNames and contentSchema take over.
 type runOpts struct {
-	boolResult bool
-	maxErrors  int
-	meter      *steps.Meter
-	limit      *errorLimit
+	boolResult    bool
+	maxErrors     int
+	meter         *steps.Meter
+	limit         *errorLimit
+	outerLocation []string // instance location of the value whose propertyNames or contentSchema started the run
 }
 
+// runOpts returns the settings for a validation that propertyNames or
+// contentSchema starts on the value of vd.
 func (vd *validator) runOpts() runOpts {
-	return runOpts{boolResult: vd.boolResult, maxErrors: vd.maxErrors, meter: vd.meter, limit: vd.limit}
+	return runOpts{boolResult: vd.boolResult, maxErrors: vd.maxErrors, meter: vd.meter, limit: vd.limit, outerLocation: vd.reportLocation()}
 }
 
-func (sch *Schema) validate(v any, regexpEngine RegexpEngine, meta *Schema, resources map[jsonPointer]*resource, assertVocabs bool, vocabularies map[string]*Vocabulary, run runOpts) error {
+// reportLocation returns the instance location to report for a string that
+// vd finds over the pattern limits: the location in the value of the
+// entry point, which a run started by propertyNames or contentSchema does
+// not have.
+func (vd *validator) reportLocation() []string {
+	if vd.outerLocation != nil {
+		return vd.outerLocation
+	}
+	return vd.vloc
+}
+
+func (sch *Schema) validate(v any, metaRegex *regexChecker, meta *Schema, resources map[jsonPointer]*resource, assertVocabs bool, vocabularies map[string]*Vocabulary, run runOpts) error {
 	run.meter.Charge(rootSteps)
 	vd := validator{
-		v:            v,
-		vloc:         make([]string, 0, 8),
-		sch:          sch,
-		scp:          &scope{sch, "", 0, nil},
-		ss:           &scopeStack{s: make([]scope, 0, 8)},
-		ev:           newEvalState(v, sch),
-		errors:       nil,
-		boolErr:      &ValidationError{},
-		boolResult:   run.boolResult,
-		maxErrors:    run.maxErrors,
-		meter:        run.meter,
-		limit:        run.limit,
-		regexpEngine: regexpEngine,
-		meta:         meta,
-		resources:    resources,
-		assertVocabs: assertVocabs,
-		vocabularies: vocabularies,
+		v:             v,
+		vloc:          make([]string, 0, 8),
+		sch:           sch,
+		scp:           &scope{sch, "", 0, nil},
+		ss:            &scopeStack{s: make([]scope, 0, 8)},
+		ev:            newEvalState(v, sch),
+		errors:        nil,
+		boolErr:       &ValidationError{},
+		boolResult:    run.boolResult,
+		maxErrors:     run.maxErrors,
+		meter:         run.meter,
+		limit:         run.limit,
+		outerLocation: run.outerLocation,
+		metaRegex:     metaRegex,
+		meta:          meta,
+		resources:     resources,
+		assertVocabs:  assertVocabs,
+		vocabularies:  vocabularies,
 	}
 	if err := vd.validate(); err != nil {
 		verr := err.(*ValidationError)
@@ -80,19 +95,20 @@ func (sch *Schema) validate(v any, regexpEngine RegexpEngine, meta *Schema, reso
 }
 
 type validator struct {
-	v            any
-	vloc         []string
-	sch          *Schema
-	scp          *scope
-	ss           *scopeStack
-	ev           *evalState // nil when no unevaluated* keyword needs annotations of v
-	errors       []*ValidationError
-	boolErr      *ValidationError // returned by failed checks of boolean mode, one per validation
-	boolResult   bool             // is interested to know valid or not (but not actuall error)
-	maxErrors    int              // errors kept in errors and in each list of causes; 0 = no limit
-	meter        *steps.Meter     // step budget of the whole validation; nil: no budget
-	limit        *errorLimit      // leaf errors of the whole validation; nil: no limit
-	regexpEngine RegexpEngine
+	v             any
+	vloc          []string
+	sch           *Schema
+	scp           *scope
+	ss            *scopeStack
+	ev            *evalState // nil when no unevaluated* keyword needs annotations of v
+	errors        []*ValidationError
+	boolErr       *ValidationError // returned by failed checks of boolean mode, one per validation
+	boolResult    bool             // is interested to know valid or not (but not actuall error)
+	maxErrors     int              // errors kept in errors and in each list of causes; 0 = no limit
+	meter         *steps.Meter     // step budget of the whole validation; nil: no budget
+	limit         *errorLimit      // leaf errors of the whole validation; nil: no limit
+	outerLocation []string         // see runOpts.outerLocation; nil at an entry point
+	metaRegex     *regexChecker    // format regex of a schema checked against its metaschema; nil for values
 
 	// meta validation
 	meta         *Schema                   // set only when validating with metaschema
@@ -202,10 +218,10 @@ func (vd *validator) validate() error {
 
 	// format --
 	if s.Format != nil {
-		vd.meter.Charge(formatSteps(s.Format.Name, v))
+		vd.meter.Charge(formatSteps(v))
 		var err error
-		if s.Format.Name == "regex" && vd.regexpEngine != nil {
-			err = vd.regexpEngine.validate(v)
+		if rc := vd.regexChecker(s); rc != nil {
+			err = rc.check(v, vd.meter, vd.reportLocation())
 		} else {
 			err = s.Format.Validate(v)
 		}
@@ -369,7 +385,7 @@ func (vd *validator) objValidate(obj map[string]any) {
 				meta = res.dialect.getSchema(vd.assertVocabs, vd.vocabularies)
 				sch = meta
 			}
-			if err := sch.validate(pname, vd.regexpEngine, meta, resources, vd.assertVocabs, vd.vocabularies, vd.runOpts()); err != nil {
+			if err := sch.validate(pname, vd.metaRegex, meta, resources, vd.assertVocabs, vd.vocabularies, vd.runOpts()); err != nil {
 				verr := err.(*ValidationError)
 				verr.InstanceLocation = vd.instanceLocation()
 				verr.SchemaURL = s.PropertyNames.Location
@@ -628,7 +644,7 @@ func (vd *validator) strValidate(str string) {
 			meta = res.dialect.getSchema(vd.assertVocabs, vd.vocabularies)
 			sch = meta
 		}
-		if err = sch.validate(*deserialized, vd.regexpEngine, meta, resources, vd.assertVocabs, vd.vocabularies, vd.runOpts()); err != nil {
+		if err = sch.validate(*deserialized, vd.metaRegex, meta, resources, vd.assertVocabs, vd.vocabularies, vd.runOpts()); err != nil {
 			verr := err.(*ValidationError)
 			verr.InstanceLocation = vd.instanceLocation()
 			verr.SchemaURL = s.Location
@@ -849,22 +865,23 @@ func (vd *validator) validateSelf(sch *Schema, refKw string, boolResult bool) er
 	scp := vd.ss.push(scope{sch, refKw, vd.scp.vid, vd.scp})
 	defer vd.ss.pop()
 	subvd := validator{
-		v:            vd.v,
-		vloc:         vd.vloc,
-		sch:          sch,
-		scp:          scp,
-		ss:           vd.ss,
-		errors:       nil,
-		boolResult:   vd.boolResult || boolResult,
-		maxErrors:    vd.maxErrors,
-		meter:        vd.meter,
-		limit:        vd.limit,
-		boolErr:      vd.boolErr,
-		regexpEngine: vd.regexpEngine,
-		meta:         vd.meta,
-		resources:    vd.resources,
-		assertVocabs: vd.assertVocabs,
-		vocabularies: vd.vocabularies,
+		v:             vd.v,
+		vloc:          vd.vloc,
+		sch:           sch,
+		scp:           scp,
+		ss:            vd.ss,
+		errors:        nil,
+		boolResult:    vd.boolResult || boolResult,
+		maxErrors:     vd.maxErrors,
+		meter:         vd.meter,
+		limit:         vd.limit,
+		boolErr:       vd.boolErr,
+		outerLocation: vd.outerLocation,
+		metaRegex:     vd.metaRegex,
+		meta:          vd.meta,
+		resources:     vd.resources,
+		assertVocabs:  vd.assertVocabs,
+		vocabularies:  vd.vocabularies,
 	}
 	subvd.handleMeta()
 	switch {
@@ -909,22 +926,23 @@ func (vd *validator) validateVal(sch *Schema, v any, vtok string, boolResult boo
 	scp := vd.ss.push(scope{sch, "", vd.scp.vid + 1, vd.scp})
 	defer vd.ss.pop()
 	subvd := validator{
-		v:            v,
-		vloc:         vloc,
-		sch:          sch,
-		scp:          scp,
-		ss:           vd.ss,
-		errors:       nil,
-		boolResult:   vd.boolResult || boolResult,
-		maxErrors:    vd.maxErrors,
-		meter:        vd.meter,
-		limit:        vd.limit,
-		boolErr:      vd.boolErr,
-		regexpEngine: vd.regexpEngine,
-		meta:         vd.meta,
-		resources:    vd.resources,
-		assertVocabs: vd.assertVocabs,
-		vocabularies: vd.vocabularies,
+		v:             v,
+		vloc:          vloc,
+		sch:           sch,
+		scp:           scp,
+		ss:            vd.ss,
+		errors:        nil,
+		boolResult:    vd.boolResult || boolResult,
+		maxErrors:     vd.maxErrors,
+		meter:         vd.meter,
+		limit:         vd.limit,
+		boolErr:       vd.boolErr,
+		outerLocation: vd.outerLocation,
+		metaRegex:     vd.metaRegex,
+		meta:          vd.meta,
+		resources:     vd.resources,
+		assertVocabs:  vd.assertVocabs,
+		vocabularies:  vd.vocabularies,
 	}
 	subvd.handleMeta()
 	subvd.ev = newEvalState(v, subvd.sch)
@@ -936,22 +954,23 @@ func (vd *validator) validateValue(sch *Schema, v any, vpath []string) error {
 	scp := vd.ss.push(scope{sch, "", vd.scp.vid + 1, vd.scp})
 	defer vd.ss.pop()
 	subvd := validator{
-		v:            v,
-		vloc:         vloc,
-		sch:          sch,
-		scp:          scp,
-		ss:           vd.ss,
-		errors:       nil,
-		boolResult:   vd.boolResult,
-		maxErrors:    vd.maxErrors,
-		meter:        vd.meter,
-		limit:        vd.limit,
-		boolErr:      vd.boolErr,
-		regexpEngine: vd.regexpEngine,
-		meta:         vd.meta,
-		resources:    vd.resources,
-		assertVocabs: vd.assertVocabs,
-		vocabularies: vd.vocabularies,
+		v:             v,
+		vloc:          vloc,
+		sch:           sch,
+		scp:           scp,
+		ss:            vd.ss,
+		errors:        nil,
+		boolResult:    vd.boolResult,
+		maxErrors:     vd.maxErrors,
+		meter:         vd.meter,
+		limit:         vd.limit,
+		boolErr:       vd.boolErr,
+		outerLocation: vd.outerLocation,
+		metaRegex:     vd.metaRegex,
+		meta:          vd.meta,
+		resources:     vd.resources,
+		assertVocabs:  vd.assertVocabs,
+		vocabularies:  vd.vocabularies,
 	}
 	subvd.handleMeta()
 	subvd.ev = newEvalState(v, subvd.sch)
@@ -1061,6 +1080,19 @@ func (vd *validator) validateRefs() {
 		}
 		vd.addErr(vd.validateRef(sch, "$dynamicRef"))
 	}
+}
+
+// regexChecker returns the check of the format regex of s, or nil when the
+// format of s is another one: the check of the metaschema when a schema is
+// checked, otherwise the one that s was compiled with.
+func (vd *validator) regexChecker(s *Schema) *regexChecker {
+	if s.Format.Name != "regex" {
+		return nil
+	}
+	if vd.metaRegex != nil {
+		return vd.metaRegex
+	}
+	return s.regexFormat
 }
 
 // error helpers --

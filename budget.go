@@ -60,11 +60,13 @@ func (m *Meter) exhausted() bool {
 
 // run calls f, which charges m, and returns a *BudgetError when m is
 // exhausted on entry, when it runs out in f, or when code in f recovered
-// its panic; f is not called at all in the first case.
-func (m *Meter) run(f func()) error {
+// its panic; f is not called at all in the first case. It returns the
+// *PatternLimitError of a string that f found over the pattern limits.
+func (m *Meter) run(f func()) (err error) {
 	if m.exhausted() {
 		return m.budgetError()
 	}
+	defer recoverPatternLimit(&err, nil)
 	// an exhausted meter panics where it runs out, so that no more work is done
 	if !m.steps.Run(f) {
 		return m.budgetError()
@@ -81,7 +83,9 @@ func (m *Meter) budgetError() *BudgetError {
 // steps: 8 per subschema visit, 1 per regexp step, and the work proportional
 // to the size of v or of the schema (members and items iterated, bytes
 // compared, hashed, parsed or decoded). When m runs out, or is exhausted
-// already, it returns false and a *BudgetError, and the verdict is unknown.
+// already, it returns false and a *BudgetError. For a string of the format
+// regex over the pattern limits it returns false and a *PatternLimitError.
+// The verdict is unknown in both cases.
 func (sch *Schema) ValidBudget(v any, m *Meter) (bool, error) {
 	var err error
 	if berr := m.run(func() {
@@ -103,7 +107,9 @@ type Limits struct {
 // ValidBudget does, and keeps the errors within lim. It returns (nil, nil)
 // for a valid value and (*ValidationError, nil) for an invalid one. When m
 // runs out, or is exhausted already, the verdict is unknown, and it returns
-// (nil, *BudgetError).
+// (nil, *BudgetError). For a string of the format regex over the pattern
+// limits it returns (nil, *PatternLimitError), and the verdict is unknown
+// too.
 //
 // The *ValidationError has at most lim.MaxLeaves leaf errors, and then one
 // more leaf of kind kind.ErrorsTruncated when errors were left out. Errors
@@ -207,16 +213,12 @@ func numberSteps(v any) int64 {
 	return 1
 }
 
-// formatSteps is the cost of checking format on v. The regex format
-// compiles v, which costs more per byte than reading it.
-func formatSteps(format string, v any) int64 {
+// formatSteps is the cost of checking format on v. Compiling a string of the
+// regex format charges its own steps besides.
+func formatSteps(v any) int64 {
 	s, ok := v.(string)
 	if !ok {
 		return 1
-	}
-	if format == "regex" {
-		// counted repeats of Unicode classes cost about 150 ns per byte of the pattern
-		return 1024*int64(len(s)) + 1
 	}
 	// We charge 1 step per byte, because json-pointer, ipv4, semver and others
 	// split the string and parse each part, up to ~500 ns per 64 bytes, and
