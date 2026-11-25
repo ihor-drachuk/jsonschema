@@ -133,6 +133,12 @@ func Compile(expr string) (*Regexp, error) {
 	return compile(expr, syntax.Perl, false)
 }
 
+// CompileBudget is Compile within the limits of b, charging b.Meter for the
+// work. When b.Meter runs out, it panics as steps.Meter.Charge does.
+func CompileBudget(expr string, b syntax.Budget) (*Regexp, error) {
+	return compileBudget(expr, syntax.Perl, false, b)
+}
+
 // CompilePOSIX is like [Compile] but restricts the regular expression
 // to POSIX ERE (egrep) syntax and changes the match semantics to
 // leftmost-longest.
@@ -167,18 +173,23 @@ func (re *Regexp) Longest() {
 }
 
 func compile(expr string, mode syntax.Flags, longest bool) (*Regexp, error) {
-	re, err := syntax.Parse(expr, mode)
+	return compileBudget(expr, mode, longest, syntax.Budget{})
+}
+
+func compileBudget(expr string, mode syntax.Flags, longest bool, b syntax.Budget) (*Regexp, error) {
+	re, err := b.Parse(expr, mode)
 	if err != nil {
 		return nil, err
 	}
 	maxCap := re.MaxCap()
 	capNames := re.CapNames()
 
-	re = re.Simplify()
-	prog, err := syntax.Compile(re)
-	if err != nil {
-		return nil, err
-	}
+	re = b.Simplify(re)
+	prog := b.Compile(re)
+	// 16 steps pay for the Regexp and its names. The prefix, minInputLen and
+	// the other walks below are bounded by the size of the program, which
+	// package syntax charges 8 steps per instruction.
+	b.Meter.Charge(16)
 	matchcap := prog.NumCap
 	if matchcap < 2 {
 		matchcap = 2

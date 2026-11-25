@@ -1,9 +1,11 @@
 package regexp
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
+	"github.com/santhosh-tekuri/jsonschema/v6/internal/regexp/syntax"
 	"github.com/santhosh-tekuri/jsonschema/v6/internal/steps"
 )
 
@@ -60,6 +62,53 @@ func TestMatchStringMeterEngines(t *testing.T) {
 		if over := short.Spent() - budget; over > int64(len(re.prog.Inst))+1 {
 			t.Errorf("%s: spent %d over budget %d", c.name, over, budget)
 		}
+	}
+}
+
+func TestCompileBudgetSameAsCompile(t *testing.T) {
+	for _, test := range findTests {
+		want := MustCompile(test.pat)
+		m := steps.New(1 << 40)
+		got, err := CompileBudget(test.pat, syntax.Budget{Meter: m})
+		if err != nil {
+			t.Fatalf("%q: %v", test.pat, err)
+		}
+		if got.prog.String() != want.prog.String() || got.prefix != want.prefix || got.cond != want.cond ||
+			got.minInputLen != want.minInputLen || got.numSubexp != want.numSubexp {
+			t.Errorf("%q: CompileBudget differs from Compile", test.pat)
+		}
+		if m.Spent() == 0 {
+			t.Errorf("%q: nothing charged", test.pat)
+		}
+	}
+}
+
+func TestCompileBudgetStopsOnExhaustion(t *testing.T) {
+	pattern := `(?i)[a-z]{2,20}\pL+`
+	full := steps.New(1 << 40)
+	if _, err := CompileBudget(pattern, syntax.Budget{Meter: full}); err != nil {
+		t.Fatal(err)
+	}
+	for _, budget := range []int64{1, full.Spent() / 2, full.Spent() - 1} {
+		m := steps.New(budget)
+		var err error
+		if m.Run(func() { _, err = CompileBudget(pattern, syntax.Budget{Meter: m}) }) {
+			t.Errorf("budget %d of %d: compiled, error %v", budget, full.Spent(), err)
+		}
+	}
+	m := steps.New(full.Spent())
+	if !m.Run(func() { CompileBudget(pattern, syntax.Budget{Meter: m}) }) {
+		t.Errorf("budget %d: stopped, though it is what compiling spends", full.Spent())
+	}
+}
+
+func TestCompileBudgetSizeLimit(t *testing.T) {
+	var e *syntax.Error
+	if _, err := CompileBudget(`a{100}`, syntax.Budget{MaxSize: 99}); !errors.As(err, &e) || e.Code != syntax.ErrLarge {
+		t.Errorf("a{100} under MaxSize 99: %v, want ErrLarge", err)
+	}
+	if _, err := CompileBudget(`a{100}`, syntax.Budget{MaxSize: 100}); err != nil {
+		t.Errorf("a{100} within MaxSize 100: %v", err)
 	}
 }
 
