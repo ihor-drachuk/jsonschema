@@ -40,7 +40,7 @@ func TestStepsPinned(t *testing.T) {
 		parse, simplify, compile int64
 	}{
 		{`abc`, 19, 1, 41},
-		{`(?i)k`, 15, 1, 25},
+		{`(?i)k`, 15, 1, 29},
 		{`(?i)[a-z]`, 116, 1, 25},
 		{`\pL`, 8399, 1, 25}, // the steps of Unicode tables change with the tables of the Go release
 		{`(?i)\pL`, 15951, 1, 25},
@@ -49,18 +49,18 @@ func TestStepsPinned(t *testing.T) {
 		{`[[:alpha:]]`, 31, 1, 25},
 		{`[[:a]`, 30, 1, 25},
 		{`(?i)[[:upper:]]`, 140, 1, 25},
-		{`a|b|c`, 28, 1, 25},
+		{`a|b|c`, 28, 1, 29},
 		{`abc|abd`, 84, 7, 43},
-		{`[ab]x|[ab]y`, 91, 7, 35},
+		{`[ab]x|[ab]y`, 91, 7, 43},
 		{`.|\n`, 20, 1, 25},
-		{`x{3,5}`, 22, 15, 81},
-		{`x{2,}`, 21, 8, 44},
+		{`x{3,5}`, 22, 15, 85},
+		{`x{2,}`, 21, 8, 48},
 		{`x{0}`, 18, 3, 25},
-		{`(a)*`, 24, 6, 51},
-		{`(?:(?:a.)b.)c.`, 80, 15, 71},
+		{`(a)*`, 24, 6, 55},
+		{`(?:(?:a.)b.)c.`, 80, 15, 83},
 		{`a(?:b(?:c))`, 31, 1, 41},
 		{`\p{Greek}`, 315, 1, 25},
-		{`(?:ab){2}(?:ab){2}`, 69, 17, 87},
+		{`(?:ab){2}(?:ab){2}`, 69, 17, 95},
 	} {
 		parse, simplify, compile := stageSteps(t, tt.pattern)
 		if parse != tt.parse || simplify != tt.simplify || compile != tt.compile {

@@ -67,8 +67,9 @@ type frag struct {
 }
 
 type compiler struct {
-	p     *Prog
-	meter *steps.Meter // charged per instruction and per node; nil: no budget
+	p           *Prog
+	meter       *steps.Meter       // charged per instruction and per node; nil: no budget
+	rune0Copies map[*Regexp][]rune // copies of Rune of nodes that keep it in Rune0
 }
 
 // Compile compiles the regexp into a program to be executed.
@@ -106,9 +107,10 @@ func (c *compiler) compile(re *Regexp) frag {
 		if len(re.Rune) == 0 {
 			return c.nop()
 		}
+		runes := c.runes(re)
 		var f frag
-		for j := range re.Rune {
-			f1 := c.rune(re.Rune[j:j+1], re.Flags)
+		for j := range runes {
+			f1 := c.rune(runes[j:j+1], re.Flags)
 			if j == 0 {
 				f = f1
 			} else {
@@ -117,7 +119,7 @@ func (c *compiler) compile(re *Regexp) frag {
 		}
 		return f
 	case OpCharClass:
-		return c.rune(re.Rune, re.Flags)
+		return c.rune(c.runes(re), re.Flags)
 	case OpAnyCharNotNL:
 		return c.rune(anyRuneNotNL, 0)
 	case OpAnyChar:
@@ -166,6 +168,25 @@ func (c *compiler) compile(re *Regexp) frag {
 		return f
 	}
 	panic("regexp: unhandled case in compile")
+}
+
+// runes returns re.Rune for the instructions of re. When re.Rune is stored
+// in re.Rune0, it returns a copy, one per node, because an instruction that
+// pointed into re.Rune0 would keep the whole node, 112 bytes for a rune.
+func (c *compiler) runes(re *Regexp) []rune {
+	if len(re.Rune) == 0 || &re.Rune[0] != &re.Rune0[0] {
+		return re.Rune
+	}
+	if r, ok := c.rune0Copies[re]; ok {
+		return r
+	}
+	c.meter.Charge(4)
+	if c.rune0Copies == nil {
+		c.rune0Copies = make(map[*Regexp][]rune)
+	}
+	r := append([]rune(nil), re.Rune...)
+	c.rune0Copies[re] = r
+	return r
 }
 
 func (c *compiler) inst(op InstOp) frag {
