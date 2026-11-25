@@ -46,7 +46,7 @@ func TestValidateLimitsErrors(t *testing.T) {
 		{1, 1, true},
 	}
 	for _, c := range cases {
-		verr, err := sch.ValidateLimits(v, 1<<30, jsonschema.Limits{MaxLeaves: c.maxLeaves})
+		verr, err := sch.ValidateLimits(v, jsonschema.NewMeter(1<<30), jsonschema.Limits{MaxLeaves: c.maxLeaves})
 		if err != nil || verr == nil {
 			t.Fatalf("MaxLeaves %d: got %v, %v", c.maxLeaves, verr, err)
 		}
@@ -55,7 +55,7 @@ func TestValidateLimitsErrors(t *testing.T) {
 			t.Errorf("MaxLeaves %d: %d leaves, truncated=%v; want %d, %v", c.maxLeaves, len(list), truncated, c.leaves, c.truncated)
 		}
 	}
-	verr, err := sch.ValidateLimits([]any{"a"}, 1<<30, jsonschema.Limits{MaxLeaves: 32})
+	verr, err := sch.ValidateLimits([]any{"a"}, jsonschema.NewMeter(1<<30), jsonschema.Limits{MaxLeaves: 32})
 	if verr != nil || err != nil {
 		t.Errorf("valid value: got %v, %v", verr, err)
 	}
@@ -63,7 +63,7 @@ func TestValidateLimitsErrors(t *testing.T) {
 
 func TestValidateLimitsTruncatedLeafIsLast(t *testing.T) {
 	sch := compileTest(t, `{"items":{"type":"string"}}`)
-	verr, err := sch.ValidateLimits([]any{1, 2, 3}, 1<<30, jsonschema.Limits{MaxLeaves: 1})
+	verr, err := sch.ValidateLimits([]any{1, 2, 3}, jsonschema.NewMeter(1<<30), jsonschema.Limits{MaxLeaves: 1})
 	if err != nil || verr == nil || len(verr.Causes) == 0 {
 		t.Fatalf("got %v, %v", verr, err)
 	}
@@ -74,7 +74,7 @@ func TestValidateLimitsTruncatedLeafIsLast(t *testing.T) {
 
 func TestValidateLimitsRoundsHugeGot(t *testing.T) {
 	sch := compileTest(t, `{"maximum":0}`)
-	verr, err := sch.ValidateLimits(json.Number("1e999999"), 1<<30, jsonschema.Limits{MaxLeaves: 32})
+	verr, err := sch.ValidateLimits(json.Number("1e999999"), jsonschema.NewMeter(1<<30), jsonschema.Limits{MaxLeaves: 32})
 	if err != nil || verr == nil {
 		t.Fatalf("got %v, %v", verr, err)
 	}
@@ -109,7 +109,7 @@ func TestValidateLimitsLeavesWithoutCauses(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		verr, err := sch.ValidateLimits(v, 1<<30, jsonschema.Limits{MaxLeaves: 1})
+		verr, err := sch.ValidateLimits(v, jsonschema.NewMeter(1<<30), jsonschema.Limits{MaxLeaves: 1})
 		if err != nil || verr == nil {
 			t.Fatalf("%s: got %v, %v", c.schema, verr, err)
 		}
@@ -147,7 +147,7 @@ func TestValidateLimitsVerdicts(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		verr, err := sch.ValidateLimits(v, 1<<30, jsonschema.Limits{MaxLeaves: 1})
+		verr, err := sch.ValidateLimits(v, jsonschema.NewMeter(1<<30), jsonschema.Limits{MaxLeaves: 1})
 		if err != nil {
 			t.Fatalf("%s: %v", c.schema, err)
 		}
@@ -160,7 +160,7 @@ func TestValidateLimitsVerdicts(t *testing.T) {
 func TestValidateLimitsBudget(t *testing.T) {
 	sch := compileTest(t, refChain(24))
 	for _, budget := range []int64{64 << 20, 0, -1} {
-		verr, err := sch.ValidateLimits(0, budget, jsonschema.Limits{MaxLeaves: 32})
+		verr, err := sch.ValidateLimits(0, jsonschema.NewMeter(budget), jsonschema.Limits{MaxLeaves: 32})
 		var be *jsonschema.BudgetError
 		if verr != nil || !errors.Is(err, jsonschema.ErrBudgetExhausted) || !errors.As(err, &be) || be.Budget != budget {
 			t.Errorf("budget %d: got %v, %v", budget, verr, err)

@@ -14,11 +14,11 @@ import (
 // ErrBudgetExhausted is matched by errors.Is for every *BudgetError.
 var ErrBudgetExhausted = errors.New("jsonschema: step budget exhausted")
 
-// BudgetError reports that validation stopped because its step budget ran
-// out. The verdict is unknown.
+// BudgetError reports that a call stopped because its Meter ran out. The
+// verdict or the result of that call is unknown.
 type BudgetError struct {
-	Budget int64 // steps allowed
-	Spent  int64 // steps charged when validation stopped
+	Budget int64 // steps that the Meter allows
+	Spent  int64 // steps charged to the Meter by all calls given it, when the call stopped
 }
 
 func (e *BudgetError) Error() string {
@@ -30,21 +30,64 @@ func (e *BudgetError) Is(target error) bool {
 	return target == ErrBudgetExhausted
 }
 
-// ValidBudget reports whether v is valid against sch, without building
-// errors, and spends at most budget steps on it. The work of validation is
-// charged in steps: 8 per subschema visit, 1 per regexp step, and the work
-// proportional to the size of v or of the schema (members and items
-// iterated, bytes compared, hashed, parsed or decoded). When the budget runs
-// out, or budget <= 0, it returns false and a *BudgetError.
-func (sch *Schema) ValidBudget(v any, budget int64) (bool, error) {
-	if budget <= 0 {
-		return false, &BudgetError{Budget: budget}
+// Meter counts the steps of one request against one budget. Every call
+// given the same Meter adds its steps to Spent: compiling the schema,
+// validating the value and repeating a validation spend from the same
+// budget. A call that finds the Meter exhausted returns a *BudgetError at
+// once. A Meter is never reset, and it is not safe for concurrent use.
+// Passing a nil *Meter panics.
+type Meter struct {
+	steps steps.Meter
+}
+
+// NewMeter returns a Meter that allows budget steps. With budget <= 0 it is
+// exhausted from the start, and so is the zero Meter.
+func NewMeter(budget int64) *Meter {
+	return &Meter{steps: *steps.New(budget)}
+}
+
+// Spent returns the steps charged to m by all calls so far. After a call ran
+// out on m, it is above the budget by the part of the charge that did not
+// fit, and more when extension code recovered the panic and went on.
+func (m *Meter) Spent() int64 {
+	return m.steps.Spent()
+}
+
+// exhausted reports whether nothing is left of the budget of m.
+func (m *Meter) exhausted() bool {
+	return m.steps.Spent() >= m.steps.Budget()
+}
+
+// run calls f, which charges m, and returns a *BudgetError when m is
+// exhausted on entry, when it runs out in f, or when code in f recovered
+// its panic; f is not called at all in the first case.
+func (m *Meter) run(f func()) error {
+	if m.exhausted() {
+		return m.budgetError()
 	}
-	meter := steps.New(budget)
-	var err error
 	// an exhausted meter panics where it runs out, so that no more work is done
-	if !meter.Run(func() { err = sch.validate(v, nil, nil, nil, false, nil, runOpts{boolResult: true, meter: meter}) }) {
-		return false, &BudgetError{Budget: budget, Spent: meter.Spent()}
+	if !m.steps.Run(f) {
+		return m.budgetError()
+	}
+	return nil
+}
+
+func (m *Meter) budgetError() *BudgetError {
+	return &BudgetError{Budget: m.steps.Budget(), Spent: m.Spent()}
+}
+
+// ValidBudget reports whether v is valid against sch, without building
+// errors, charging m for the work. The work of validation is charged in
+// steps: 8 per subschema visit, 1 per regexp step, and the work proportional
+// to the size of v or of the schema (members and items iterated, bytes
+// compared, hashed, parsed or decoded). When m runs out, or is exhausted
+// already, it returns false and a *BudgetError, and the verdict is unknown.
+func (sch *Schema) ValidBudget(v any, m *Meter) (bool, error) {
+	var err error
+	if berr := m.run(func() {
+		err = sch.validate(v, nil, nil, nil, false, nil, runOpts{boolResult: true, meter: &m.steps})
+	}); berr != nil {
+		return false, berr
 	}
 	return err == nil, nil
 }
@@ -56,11 +99,11 @@ type Limits struct {
 	MaxLeaves int
 }
 
-// ValidateLimits validates v against sch like Validate, spending at most
-// budget steps on it as ValidBudget does, and keeps the errors within lim.
-// It returns (nil, nil) for a valid value and (*ValidationError, nil) for an
-// invalid one. When the budget runs out, or budget <= 0, the verdict is
-// unknown, and it returns (nil, *BudgetError).
+// ValidateLimits validates v against sch like Validate, charging m as
+// ValidBudget does, and keeps the errors within lim. It returns (nil, nil)
+// for a valid value and (*ValidationError, nil) for an invalid one. When m
+// runs out, or is exhausted already, the verdict is unknown, and it returns
+// (nil, *BudgetError).
 //
 // The *ValidationError has at most lim.MaxLeaves leaf errors, and then one
 // more leaf of kind kind.ErrorsTruncated when errors were left out. Errors
@@ -74,15 +117,13 @@ type Limits struct {
 //
 // Leaving errors out never makes an invalid value valid, unless an
 // extension drops the errors of a subschema it validated.
-func (sch *Schema) ValidateLimits(v any, budget int64, lim Limits) (*ValidationError, error) {
-	if budget <= 0 {
-		return nil, &BudgetError{Budget: budget}
-	}
-	meter := steps.New(budget)
+func (sch *Schema) ValidateLimits(v any, m *Meter, lim Limits) (*ValidationError, error) {
 	limit := &errorLimit{maxLeaves: max(lim.MaxLeaves, 0)}
 	var err error
-	if !meter.Run(func() { err = sch.validate(v, nil, nil, nil, false, nil, runOpts{meter: meter, limit: limit}) }) {
-		return nil, &BudgetError{Budget: budget, Spent: meter.Spent()}
+	if berr := m.run(func() {
+		err = sch.validate(v, nil, nil, nil, false, nil, runOpts{meter: &m.steps, limit: limit})
+	}); berr != nil {
+		return nil, berr
 	}
 	verr, ok := err.(*ValidationError)
 	if !ok {

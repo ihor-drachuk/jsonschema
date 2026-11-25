@@ -62,7 +62,7 @@ func TestValidBudgetExhausted(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ok, err := sch.ValidBudget(v, budget)
+		ok, err := sch.ValidBudget(v, jsonschema.NewMeter(budget))
 		var be *jsonschema.BudgetError
 		if ok || !errors.Is(err, jsonschema.ErrBudgetExhausted) || !errors.As(err, &be) {
 			t.Errorf("%s: got %v, %v, want *BudgetError", p.name, ok, err)
@@ -90,7 +90,7 @@ func TestValidBudgetVerdicts(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ok, err := sch.ValidBudget(v, 1<<20)
+		ok, err := sch.ValidBudget(v, jsonschema.NewMeter(1<<20))
 		if err != nil || ok != c.valid {
 			t.Errorf("%s with %s: got %v, %v, want %v", c.schema, c.data, ok, err, c.valid)
 		}
@@ -99,12 +99,85 @@ func TestValidBudgetVerdicts(t *testing.T) {
 
 func TestValidBudgetNotPositive(t *testing.T) {
 	sch := compileTest(t, `true`)
-	for _, budget := range []int64{0, -1} {
-		ok, err := sch.ValidBudget(1, budget)
+	for _, c := range []struct {
+		budget int64
+		m      *jsonschema.Meter
+	}{{0, jsonschema.NewMeter(0)}, {-1, jsonschema.NewMeter(-1)}, {0, &jsonschema.Meter{}}} {
+		ok, err := sch.ValidBudget(1, c.m)
 		var be *jsonschema.BudgetError
-		if ok || !errors.As(err, &be) || be.Budget != budget || be.Spent != 0 {
-			t.Errorf("budget %d: got %v, %v", budget, ok, err)
+		if ok || !errors.As(err, &be) || be.Budget != c.budget || be.Spent != 0 || c.m.Spent() != 0 {
+			t.Errorf("budget %d: got %v, %v", c.budget, ok, err)
 		}
+	}
+}
+
+// TestMeterIsShared checks that calls given one Meter spend from one budget,
+// as the separate calls would spend in total, and that a Meter they have
+// exhausted stops the next call at once.
+func TestMeterIsShared(t *testing.T) {
+	const schema = `{"properties":{"a":{"pattern":"^[a-z]+$"}},"required":["a"]}`
+	doc, err := jsonschema.UnmarshalJSON(strings.NewReader(schema))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := jsonschema.UnmarshalJSON(strings.NewReader(`{"a":"xyz","b":1}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := func(meter func() *jsonschema.Meter) (int64, error) {
+		comp := jsonschema.NewCompiler()
+		if err := comp.AddResource("http://test/schema.json", doc); err != nil {
+			t.Fatal(err)
+		}
+		m := meter()
+		sch, err := comp.CompileBudget("http://test/schema.json", m)
+		if err != nil {
+			return 0, err
+		}
+		spent := m.Spent()
+		m = meter()
+		if _, err := sch.ValidBudget(v, m); err != nil {
+			return 0, err
+		}
+		spent += m.Spent()
+		m = meter()
+		if _, err := sch.ValidateLimits(v, m, jsonschema.Limits{MaxLeaves: 32}); err != nil {
+			return 0, err
+		}
+		return spent + m.Spent(), nil
+	}
+	separate, err := calls(func() *jsonschema.Meter { return jsonschema.NewMeter(1 << 30) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared := jsonschema.NewMeter(1 << 30)
+	if _, err := calls(func() *jsonschema.Meter { return shared }); err != nil {
+		t.Fatal(err)
+	}
+	if shared.Spent() != separate {
+		t.Errorf("one meter spent %d, the three calls on their own %d", shared.Spent(), separate)
+	}
+
+	short := jsonschema.NewMeter(separate - 1)
+	_, err = calls(func() *jsonschema.Meter { return short })
+	var be *jsonschema.BudgetError
+	if !errors.As(err, &be) || be.Budget != separate-1 || be.Spent <= be.Budget {
+		t.Fatalf("calls on a meter one step short: %v", err)
+	}
+	spent := short.Spent()
+	sch := compileTest(t, schema)
+	if ok, err := sch.ValidBudget(v, short); ok || !errors.As(err, &be) || be.Spent != spent || short.Spent() != spent {
+		t.Errorf("exhausted meter: got %v, %v; spent %d, want %d", ok, err, short.Spent(), spent)
+	}
+
+	// a meter spent to its budget exactly finishes the calls, and stops the
+	// next one at once
+	exact := jsonschema.NewMeter(separate)
+	if _, err := calls(func() *jsonschema.Meter { return exact }); err != nil || exact.Spent() != separate {
+		t.Fatalf("calls on a meter of their steps exactly: %v, spent %d of %d", err, exact.Spent(), separate)
+	}
+	if ok, err := sch.ValidBudget(v, exact); ok || !errors.As(err, &be) || be.Spent != separate || exact.Spent() != separate {
+		t.Errorf("meter spent to its budget: got %v, %v; spent %d, want %d", ok, err, exact.Spent(), separate)
 	}
 }
 
@@ -121,38 +194,20 @@ func TestValidBudgetCountsWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	spent := func(v any, budget int64) (int64, error) {
-		_, err := sch.ValidBudget(v, budget)
-		var be *jsonschema.BudgetError
-		if errors.As(err, &be) {
-			return be.Spent, nil
+	spent := func(v any) int64 {
+		m := jsonschema.NewMeter(1 << 20)
+		if _, err := sch.ValidBudget(v, m); err != nil {
+			t.Fatal(err)
 		}
-		return 0, err
-	}
-	if _, err := spent(small, 100); err != nil {
-		t.Fatal(err)
+		return m.Spent()
 	}
 	// 10002 members are 10002 steps at least
-	if s, _ := spent(large, 10000); s == 0 {
-		t.Error("10002 members fit in 10000 steps")
+	if s := spent(large); s < 10002 || s < 100*spent(small) {
+		t.Errorf("10002 members cost %d steps, 2 members %d", s, spent(small))
 	}
-	first, _ := spent(large, 1<<20)
-	if first != 0 {
-		t.Fatalf("large value exhausted 1M steps: %d", first)
-	}
-	// exhaust at the end to read the spent steps of a full run
 	var runs [3]int64
 	for i := range runs {
-		lo, hi := int64(10002), int64(1<<20)
-		for lo < hi {
-			mid := (lo + hi) / 2
-			if s, _ := spent(large, mid); s == 0 {
-				hi = mid
-			} else {
-				lo = mid + 1
-			}
-		}
-		runs[i] = lo
+		runs[i] = spent(large)
 	}
 	if runs[0] != runs[1] || runs[1] != runs[2] {
 		t.Errorf("steps of a valid value differ between runs: %v", runs)

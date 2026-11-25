@@ -112,11 +112,11 @@ func testFile(t *testing.T, suite, fpath string, draft *jsonschema.Draft) {
 			if got := boolSch.Validate(test.Data) == nil; got != test.Valid {
 				t.Fatalf("        boolean mode: valid: got %v, want %v", got, test.Valid)
 			}
-			if got, err := sch.ValidBudget(test.Data, 1<<40); err != nil || got != test.Valid {
+			if got, err := sch.ValidBudget(test.Data, jsonschema.NewMeter(1<<40)); err != nil || got != test.Valid {
 				t.Fatalf("        ValidBudget: valid: got %v, %v, want %v", got, err, test.Valid)
 			}
 			for _, lim := range []jsonschema.Limits{{MaxLeaves: 32}, {MaxLeaves: 1}} {
-				verr, err := sch.ValidateLimits(test.Data, 1<<40, lim)
+				verr, err := sch.ValidateLimits(test.Data, jsonschema.NewMeter(1<<40), lim)
 				if err != nil {
 					t.Fatalf("        ValidateLimits(%+v): %v", lim, err)
 				}

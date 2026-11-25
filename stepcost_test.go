@@ -335,8 +335,8 @@ func TestBudgetStopsAtOnce(t *testing.T) {
 		sch := compileProbe(t, p)
 		for _, budget := range []int64{1000, 100000} {
 			for _, err := range []error{
-				func() error { _, err := sch.ValidBudget(v, budget); return err }(),
-				func() error { _, err := sch.ValidateLimits(v, budget, Limits{MaxLeaves: 32}); return err }(),
+				func() error { _, err := sch.ValidBudget(v, NewMeter(budget)); return err }(),
+				func() error { _, err := sch.ValidateLimits(v, NewMeter(budget), Limits{MaxLeaves: 32}); return err }(),
 			} {
 				be, ok := err.(*BudgetError)
 				if !ok {
@@ -350,7 +350,7 @@ func TestBudgetStopsAtOnce(t *testing.T) {
 		}
 		// a charge that is lost makes the probe fit in fewer steps
 		if min, ok := minProbeSteps[p.name]; ok {
-			if _, err := sch.ValidBudget(v, min); !errors.As(err, new(*BudgetError)) {
+			if _, err := sch.ValidBudget(v, NewMeter(min)); !errors.As(err, new(*BudgetError)) {
 				t.Errorf("%s: fits in %d steps; update minProbeSteps if a cost changed on purpose", p.name, min)
 			}
 		}

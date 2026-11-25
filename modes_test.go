@@ -127,13 +127,13 @@ func TestModesAgree(t *testing.T) {
 				"not-not":        boolSch.Validate(v) == nil,
 				"ValidateMax(1)": sch.ValidateMax(v, 1) == nil,
 			}
-			if ok, err := sch.ValidBudget(v, 1<<40); err == nil {
+			if ok, err := sch.ValidBudget(v, jsonschema.NewMeter(1<<40)); err == nil {
 				got["ValidBudget"] = ok
 			} else {
 				t.Fatal(err)
 			}
 			for _, lim := range limits {
-				verr, err := sch.ValidateLimits(v, 1<<40, lim)
+				verr, err := sch.ValidateLimits(v, jsonschema.NewMeter(1<<40), lim)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -147,7 +147,7 @@ func TestModesAgree(t *testing.T) {
 				}
 			}
 			if !want {
-				verr, err := sch.ValidateLimits(v, 1<<40, limits[0])
+				verr, err := sch.ValidateLimits(v, jsonschema.NewMeter(1<<40), limits[0])
 				if err != nil || verr == nil {
 					t.Fatalf("ValidateLimits gave %v, %v", verr, err)
 				}

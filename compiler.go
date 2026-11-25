@@ -5,7 +5,6 @@ import (
 	"slices"
 
 	"github.com/santhosh-tekuri/jsonschema/v6/internal/regexp"
-	"github.com/santhosh-tekuri/jsonschema/v6/internal/steps"
 )
 
 // Compiler compiles json schema into *Schema.
@@ -193,26 +192,22 @@ func (c *Compiler) Compile(loc string) (*Schema, error) {
 // the check of a schema against its metaschema.
 const compileMaxLeaves = 32
 
-// CompileBudget is like Compile, but spends at most budget steps on loading
-// and checking the schema against its metaschema and on compiling it, as
-// ValidBudget does on validation. When the budget runs out, or budget <= 0,
-// it returns a *BudgetError, and the schemas it was compiling are dropped,
-// so that the Compiler can still be used. Loading a resource with the
-// Compiler's URLLoader is not charged. The error of a schema that its
-// metaschema rejects keeps at most 32 leaf errors.
-func (c *Compiler) CompileBudget(loc string, budget int64) (*Schema, error) {
-	if budget <= 0 {
-		return nil, &BudgetError{Budget: budget}
-	}
-	meter := steps.New(budget)
-	c.roots.meter = meter
+// CompileBudget is like Compile, but charges m for loading and checking the
+// schema against its metaschema and for compiling it, as ValidBudget does
+// for validation. When m runs out, or is exhausted already, it returns a
+// *BudgetError, and the schemas it was compiling are dropped, so that the
+// Compiler can still be used. Loading a resource with the Compiler's
+// URLLoader is not charged. The error of a schema that its metaschema
+// rejects keeps at most 32 leaf errors.
+func (c *Compiler) CompileBudget(loc string, m *Meter) (*Schema, error) {
+	c.roots.meter = &m.steps
 	defer func() { c.roots.meter = nil }()
 	var sch *Schema
 	var err error
 	// the roots and the schemas of c are stored only after they are complete,
 	// so that a panic of the exhausted meter leaves c usable
-	if !meter.Run(func() { sch, err = c.Compile(loc) }) {
-		return nil, &BudgetError{Budget: budget, Spent: meter.Spent()}
+	if berr := m.run(func() { sch, err = c.Compile(loc) }); berr != nil {
+		return nil, berr
 	}
 	return sch, err
 }

@@ -28,7 +28,7 @@ func TestCompileBudgetLimitsMetaschemaErrors(t *testing.T) {
 	if err := comp.AddResource("http://test/schema.json", doc); err != nil {
 		t.Fatal(err)
 	}
-	_, err = comp.CompileBudget("http://test/schema.json", 1<<30)
+	_, err = comp.CompileBudget("http://test/schema.json", jsonschema.NewMeter(1<<30))
 	var serr *jsonschema.SchemaValidationError
 	if !errors.As(err, &serr) {
 		t.Fatalf("got %v", err)
@@ -82,7 +82,7 @@ func TestCompileBudget(t *testing.T) {
 		if err := comp.AddResource("http://test/schema.json", doc); err != nil {
 			t.Fatal(err)
 		}
-		sch, err := comp.CompileBudget("http://test/schema.json", c.budget)
+		sch, err := comp.CompileBudget("http://test/schema.json", jsonschema.NewMeter(c.budget))
 		var be *jsonschema.BudgetError
 		if got := errors.As(err, &be); got != c.exhausted {
 			t.Errorf("%s: got %v", c.name, err)
