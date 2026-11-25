@@ -69,6 +69,25 @@ func TestSizeLimit(t *testing.T) {
 	}
 }
 
+func TestWithin(t *testing.T) {
+	for _, tt := range []struct {
+		b                 Budget
+		n                 int64
+		maxSize, maxRunes int64
+	}{
+		{Budget{}, 4000, 100, 1000},
+		{Budget{MaxSize: 50, MaxRunes: 5000}, 4000, 50, 1000},
+		{Budget{MaxSize: 500, MaxRunes: 500}, 4000, 100, 500},
+		{Budget{}, 0, 1, 1},
+		{Budget{}, -10, 1, 1},
+	} {
+		got := tt.b.Within(tt.n)
+		if got.MaxSize != tt.maxSize || got.MaxRunes != tt.maxRunes {
+			t.Errorf("%+v.Within(%d) = %+v, want MaxSize %d, MaxRunes %d", tt.b, tt.n, got, tt.maxSize, tt.maxRunes)
+		}
+	}
+}
+
 func FuzzProgSize(f *testing.F) {
 	for _, pattern := range []string{
 		`a`, `a{2,5}`, `(a|b)*c`, `x(?:aaaa){10}`, `(?:a*)*`, `(?i)k{3}`, `[a-z]+?$`, `(?:(?:a{2}){3}){4}`,

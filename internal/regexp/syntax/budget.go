@@ -25,6 +25,25 @@ type Budget struct {
 	MaxRunes int64
 }
 
+// Within returns b narrowed to programs whose instructions take at most n
+// bytes, 40 per instruction, and whose parse tree has at most n/4 runes as
+// the parser counts them. A program at both limits keeps about 2n. With n of
+// 0 or less only the smallest programs fit.
+func (b Budget) Within(n int64) Budget {
+	b.MaxSize = narrowLimit(b.MaxSize, max(n/instSize, 1))
+	b.MaxRunes = narrowLimit(b.MaxRunes, max(n/runeSize, 1))
+	return b
+}
+
+// narrowLimit returns the smaller of limit and n, where a limit of 0 or less
+// is the limit of Go.
+func narrowLimit(limit, n int64) int64 {
+	if limit <= 0 || n < limit {
+		return n
+	}
+	return limit
+}
+
 // allocSteps is the cost of allocating n bytes, which the garbage collector
 // pays for later. Without it, parsing that allocates 27 bytes per step would
 // take 65 ns per step under GOGC=10 and a small heap, against 15 at GOGC=100.
