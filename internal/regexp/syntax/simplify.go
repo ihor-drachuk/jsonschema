@@ -4,7 +4,11 @@
 
 package syntax
 
-import "github.com/santhosh-tekuri/jsonschema/v6/internal/steps"
+import (
+	"unsafe"
+
+	"github.com/santhosh-tekuri/jsonschema/v6/internal/steps"
+)
 
 // Simplify returns a regexp equivalent to re but without counted repetitions
 // and with various other simplifications, such as rewriting /(?:a+)+/ to /a+/.
@@ -35,13 +39,15 @@ func simplify(re *Regexp, m *steps.Meter) *Regexp {
 			nsub := simplify(sub, m)
 			if nre == re && nsub != sub {
 				// Start a copy.
+				m.Charge(regexpSteps)
 				nre = new(Regexp)
 				*nre = *re
 				nre.Rune = nil
-				nre.Sub = append(nre.Sub0[:0], re.Sub[:i]...)
+				nre.Sub = nre.Sub0[:0]
+				appendSub(m, nre, re.Sub[:i]...)
 			}
 			if nre != re {
-				nre.Sub = append(nre.Sub, nsub)
+				appendSub(m, nre, nsub)
 			}
 		}
 		return nre
@@ -54,7 +60,7 @@ func simplify(re *Regexp, m *steps.Meter) *Regexp {
 		// Special special case: x{0} matches the empty string
 		// and doesn't even need to consider x.
 		if re.Min == 0 && re.Max == 0 {
-			m.Charge(2)
+			m.Charge(2 + regexpSteps)
 			return &Regexp{Op: OpEmptyMatch}
 		}
 
@@ -74,13 +80,13 @@ func simplify(re *Regexp, m *steps.Meter) *Regexp {
 			}
 
 			// General case: x{4,} is xxxx+.
-			m.Charge(int64(re.Min) + 2)
+			m.Charge(int64(re.Min) + 2 + regexpSteps)
 			nre := &Regexp{Op: OpConcat}
 			nre.Sub = nre.Sub0[:0]
 			for i := 0; i < re.Min-1; i++ {
-				nre.Sub = append(nre.Sub, sub)
+				appendSub(m, nre, sub)
 			}
-			nre.Sub = append(nre.Sub, simplify1(OpPlus, re.Flags, sub, nil, m))
+			appendSub(m, nre, simplify1(OpPlus, re.Flags, sub, nil, m))
 			return nre
 		}
 
@@ -98,11 +104,11 @@ func simplify(re *Regexp, m *steps.Meter) *Regexp {
 		// Build leading prefix: xx.
 		var prefix *Regexp
 		if re.Min > 0 {
-			m.Charge(int64(re.Min) + 2)
+			m.Charge(int64(re.Min) + 2 + regexpSteps)
 			prefix = &Regexp{Op: OpConcat}
 			prefix.Sub = prefix.Sub0[:0]
 			for i := 0; i < re.Min; i++ {
-				prefix.Sub = append(prefix.Sub, sub)
+				appendSub(m, prefix, sub)
 			}
 		}
 
@@ -110,15 +116,16 @@ func simplify(re *Regexp, m *steps.Meter) *Regexp {
 		if re.Max > re.Min {
 			suffix := simplify1(OpQuest, re.Flags, sub, nil, m)
 			for i := re.Min + 1; i < re.Max; i++ {
-				m.Charge(4)
+				m.Charge(4 + regexpSteps)
 				nre2 := &Regexp{Op: OpConcat}
-				nre2.Sub = append(nre2.Sub0[:0], sub, suffix)
+				nre2.Sub = nre2.Sub0[:0]
+				appendSub(m, nre2, sub, suffix)
 				suffix = simplify1(OpQuest, re.Flags, nre2, nil, m)
 			}
 			if prefix == nil {
 				return suffix
 			}
-			prefix.Sub = append(prefix.Sub, suffix)
+			appendSub(m, prefix, suffix)
 		}
 		if prefix != nil {
 			return prefix
@@ -126,7 +133,7 @@ func simplify(re *Regexp, m *steps.Meter) *Regexp {
 
 		// Some degenerate case like min > max or min < max < 0.
 		// Handle as impossible match.
-		m.Charge(2)
+		m.Charge(2 + regexpSteps)
 		return &Regexp{Op: OpNoMatch}
 	}
 
@@ -162,8 +169,16 @@ func simplify1(op Op, flags Flags, sub, re *Regexp, m *steps.Meter) *Regexp {
 		return re
 	}
 
-	m.Charge(2)
+	m.Charge(2 + regexpSteps)
 	re = &Regexp{Op: op, Flags: flags}
 	re.Sub = append(re.Sub0[:0], sub)
 	return re
+}
+
+// appendSub appends subs to re.Sub, charging m for the array that a growth
+// of re.Sub allocates.
+func appendSub(m *steps.Meter, re *Regexp, subs ...*Regexp) {
+	subCap := cap(re.Sub)
+	re.Sub = append(re.Sub, subs...)
+	chargeGrowth(m, subCap, cap(re.Sub), unsafe.Sizeof(re))
 }

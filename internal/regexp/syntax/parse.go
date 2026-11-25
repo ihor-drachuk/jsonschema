@@ -16,6 +16,7 @@ import (
 	"sync"
 	"unicode"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/santhosh-tekuri/jsonschema/v6/internal/steps"
 )
@@ -158,6 +159,7 @@ func (p *parser) newRegexp(op Op) *Regexp {
 		p.free = re.Sub0[0]
 		*re = Regexp{}
 	} else {
+		p.meter.Charge(regexpSteps)
 		re = new(Regexp)
 		p.numRegexp++
 	}
@@ -277,6 +279,9 @@ func (p *parser) calcSize(re *Regexp, force bool) int64 {
 	}
 
 	size = max(1, size)
+	if _, ok := p.size[re]; !ok {
+		p.meter.Charge(mapEntrySteps)
+	}
 	p.size[re] = size
 	return size
 }
@@ -309,6 +314,9 @@ func (p *parser) calcHeight(re *Regexp, force bool) int {
 		if h < 1+hsub {
 			h = 1 + hsub
 		}
+	}
+	if _, ok := p.height[re]; !ok {
+		p.meter.Charge(mapEntrySteps)
 	}
 	p.height[re] = h
 	return h
@@ -349,7 +357,9 @@ func (p *parser) push(re *Regexp) *Regexp {
 		p.maybeConcat(-1, 0)
 	}
 
+	stackCap := cap(p.stack)
 	p.stack = append(p.stack, re)
+	chargeGrowth(p.meter, stackCap, cap(p.stack), unsafe.Sizeof(re))
 	p.checkLimits(re)
 	return re
 }
@@ -379,7 +389,9 @@ func (p *parser) maybeConcat(r rune, flags Flags) bool {
 	// We charge by the length of re1, because a(?:b(?:c…)) copies the literal
 	// again at every level, so that the work grows with the square of the pattern.
 	p.meter.Charge(1 + int64(len(re1.Rune))/16)
+	runeCap := cap(re2.Rune)
 	re2.Rune = append(re2.Rune, re1.Rune...)
+	chargeGrowth(p.meter, runeCap, cap(re2.Rune), unsafe.Sizeof(r))
 
 	// Reuse re1 if possible.
 	if r >= 0 {
@@ -572,6 +584,7 @@ func cleanAlt(re *Regexp, meter *steps.Meter) {
 			// re.Rune will not grow any more.
 			// Make a copy or inline to reclaim storage.
 			re.Rune = append(re.Rune0[:0], re.Rune...)
+			chargeGrowth(meter, len(re.Rune0), cap(re.Rune), unsafe.Sizeof(re.Rune0[0]))
 		}
 	}
 }
@@ -587,6 +600,7 @@ func (p *parser) collapse(subs []*Regexp, op Op) *Regexp {
 	re := p.newRegexp(op)
 	re.Sub = re.Sub0[:0]
 	for _, sub := range subs {
+		subCap := cap(re.Sub)
 		if sub.Op == op {
 			// We charge per hoisted subexpression, because (?:(?:(?:a.)b.)c.)…
 			// hoists those of every level again.
@@ -597,6 +611,7 @@ func (p *parser) collapse(subs []*Regexp, op Op) *Regexp {
 			p.meter.Charge(1)
 			re.Sub = append(re.Sub, sub)
 		}
+		chargeGrowth(p.meter, subCap, cap(re.Sub), unsafe.Sizeof(sub))
 	}
 	if op == OpAlternate {
 		re.Sub = p.factor(re.Sub)
@@ -676,7 +691,9 @@ func (p *parser) factor(sub []*Regexp) []*Regexp {
 			prefix := p.newRegexp(OpLiteral)
 			prefix.Flags = strflags
 			p.meter.Charge(int64(len(str)) / 16)
+			runeCap := cap(prefix.Rune)
 			prefix.Rune = append(prefix.Rune[:0], str...)
+			chargeGrowth(p.meter, runeCap, cap(prefix.Rune), unsafe.Sizeof(str[0]))
 
 			for j := start; j < i; j++ {
 				sub[j] = p.removeLeadingString(sub[j], len(str))
@@ -685,7 +702,7 @@ func (p *parser) factor(sub []*Regexp) []*Regexp {
 			suffix := p.collapse(sub[start:i], OpAlternate) // recurse
 
 			re := p.newRegexp(OpConcat)
-			re.Sub = append(re.Sub[:0], prefix, suffix)
+			appendSub(p.meter, re, prefix, suffix)
 			out = append(out, re)
 		}
 
@@ -743,7 +760,7 @@ func (p *parser) factor(sub []*Regexp) []*Regexp {
 			suffix := p.collapse(sub[start:i], OpAlternate) // recurse
 
 			re := p.newRegexp(OpConcat)
-			re.Sub = append(re.Sub[:0], prefix, suffix)
+			appendSub(p.meter, re, prefix, suffix)
 			out = append(out, re)
 		}
 
@@ -966,6 +983,7 @@ func parse(s string, flags Flags, b Budget) (_ *Regexp, err error) {
 		if err := checkUTF8(s); err != nil {
 			return nil, err
 		}
+		p.meter.Charge(regexpSteps + allocSteps(int64(len(s))*int64(unsafe.Sizeof(rune(0)))))
 		re := literalRegexp(s, flags)
 		if len(re.Rune) > p.maxRunes {
 			panic(ErrLarge)
@@ -2091,7 +2109,10 @@ func appendRange(r []rune, lo, hi rune, meter *steps.Meter) []rune {
 		}
 	}
 
-	return append(r, lo, hi)
+	rCap := cap(r)
+	r = append(r, lo, hi)
+	chargeGrowth(meter, rCap, cap(r), unsafe.Sizeof(lo))
+	return r
 }
 
 const (
@@ -2275,7 +2296,9 @@ func negateClass(r []rune, meter *steps.Meter) []rune {
 	if nextLo <= unicode.MaxRune {
 		// It's possible for the negation to have one more
 		// range - this one - than the original class, so use append.
+		rCap := cap(r)
 		r = append(r, nextLo, unicode.MaxRune)
+		chargeGrowth(meter, rCap, cap(r), unsafe.Sizeof(nextLo))
 	}
 	return r
 }

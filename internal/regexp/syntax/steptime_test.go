@@ -4,6 +4,8 @@ package syntax
 
 import (
 	"os"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
@@ -56,22 +58,30 @@ var stepFamilies = []stepFamily{
 // spent, and returns the steps and the time.
 func runFamily(t *testing.T, f stepFamily) (int64, time.Duration) {
 	m := steps.New(1 << 62)
-	b := f.budget
-	b.Meter = m
 	start := time.Now()
 	for m.Spent() < 1<<22 {
-		re, err := b.Parse(f.pattern, Perl)
-		if err != nil {
-			t.Fatalf("%s: %v", f.name, err)
-		}
-		b.Compile(b.Simplify(re))
+		compileFamily(t, f, m)
 	}
 	return m.Spent(), time.Since(start)
 }
 
-// TestStepTime checks that no family takes more than 100 ns per step, which
-// is several times the time per step that the step budget assumes. With
-// JSONSCHEMA_STEP_COST=1 it prints the time per step of every family.
+// compileFamily parses, simplifies and compiles f.pattern within the limits
+// of f, charging m.
+func compileFamily(t *testing.T, f stepFamily, m *steps.Meter) {
+	t.Helper()
+	b := f.budget
+	b.Meter = m
+	re, err := b.Parse(f.pattern, Perl)
+	if err != nil {
+		t.Fatalf("%s: %v", f.name, err)
+	}
+	b.Compile(b.Simplify(re))
+}
+
+// TestStepTime checks that no family takes more than 40 ns per step while
+// the garbage collector runs at GOGC=10, which makes the time of allocated
+// bytes several times larger than at GOGC=100. With JSONSCHEMA_STEP_COST=1 it
+// prints the time per step of every family.
 func TestStepTime(t *testing.T) {
 	if testing.Short() {
 		t.Skip("measures time")
@@ -80,6 +90,7 @@ func TestStepTime(t *testing.T) {
 	if _, err := Parse(`\p{Greek}`, Perl); err != nil { // the alias tables are built once, outside any budget
 		t.Fatal(err)
 	}
+	defer debug.SetGCPercent(debug.SetGCPercent(10))
 	for _, f := range stepFamilies {
 		best := 0.0
 		var spent int64
@@ -92,8 +103,21 @@ func TestStepTime(t *testing.T) {
 		if print {
 			t.Logf("%-24s %6.1f ns/step over %d steps", f.name, best, spent)
 		}
-		if best > 100 {
-			t.Errorf("%s: %.1f ns per step, more than 100", f.name, best)
+		if best > 40 {
+			t.Errorf("%s: %.1f ns per step, more than 40", f.name, best)
+		}
+	}
+}
+
+func TestAllocationsCharged(t *testing.T) {
+	for _, f := range stepFamilies {
+		m := steps.New(1 << 62)
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		compileFamily(t, f, m)
+		runtime.ReadMemStats(&after)
+		if allocated := int64(after.TotalAlloc - before.TotalAlloc); allocated > 8*m.Spent() {
+			t.Errorf("%s: %d bytes allocated for %d steps, more than 8 per step", f.name, allocated, m.Spent())
 		}
 	}
 }

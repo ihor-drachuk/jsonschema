@@ -39,33 +39,53 @@ func TestStepsPinned(t *testing.T) {
 		pattern                  string
 		parse, simplify, compile int64
 	}{
-		{`abc`, 19, 1, 41},
-		{`(?i)k`, 15, 1, 29},
-		{`(?i)[a-z]`, 116, 1, 25},
-		{`\pL`, 8399, 1, 25}, // the steps of Unicode tables change with the tables of the Go release
-		{`(?i)\pL`, 15951, 1, 25},
-		{`\PL`, 8320, 1, 25},
-		{`[^a]`, 20, 1, 25},
-		{`[[:alpha:]]`, 31, 1, 25},
-		{`[[:a]`, 30, 1, 25},
-		{`(?i)[[:upper:]]`, 140, 1, 25},
-		{`a|b|c`, 28, 1, 29},
-		{`abc|abd`, 84, 7, 43},
-		{`[ab]x|[ab]y`, 91, 7, 43},
-		{`.|\n`, 20, 1, 25},
-		{`x{3,5}`, 22, 15, 85},
-		{`x{2,}`, 21, 8, 48},
-		{`x{0}`, 18, 3, 25},
-		{`(a)*`, 24, 6, 55},
-		{`(?:(?:a.)b.)c.`, 80, 15, 83},
-		{`a(?:b(?:c))`, 31, 1, 41},
-		{`\p{Greek}`, 315, 1, 25},
-		{`(?:ab){2}(?:ab){2}`, 69, 17, 95},
+		{`abc`, 71, 1, 116},
+		{`(?i)k`, 35, 1, 69},
+		{`(?i)[a-z]`, 150, 1, 60},
+		{`\pL`, 11825, 1, 60}, // the steps of Unicode tables change with the tables of the Go release
+		{`(?i)\pL`, 22016, 1, 60},
+		{`\PL`, 11746, 1, 60},
+		{`[^a]`, 42, 1, 60},
+		{`[[:alpha:]]`, 53, 1, 60},
+		{`[[:a]`, 56, 1, 60},
+		{`(?i)[[:upper:]]`, 181, 1, 60},
+		{`a|b|c`, 82, 1, 70},
+		{`abc|abd`, 201, 7, 118},
+		{`[ab]x|[ab]y`, 235, 7, 90},
+		{`.|\n`, 74, 1, 60},
+		{`x{3,5}`, 61, 79, 250},
+		{`x{2,}`, 60, 38, 128},
+		{`x{0}`, 57, 17, 60},
+		{`(a)*`, 84, 6, 135},
+		{`(?:(?:a.)b.)c.`, 282, 15, 173},
+		{`a(?:b(?:c))`, 123, 1, 116},
+		{`\p{Greek}`, 461, 1, 60},
+		{`(?:ab){2}(?:ab){2}`, 201, 65, 267},
+		// beyond 1000 nodes the parser keeps the height of each node
+		{strings.Repeat("(a)", 1100), 106202, 6603, 105012},
 	} {
 		parse, simplify, compile := stageSteps(t, tt.pattern)
 		if parse != tt.parse || simplify != tt.simplify || compile != tt.compile {
-			t.Errorf("%q: steps %d, %d, %d; want %d, %d, %d",
+			t.Errorf("%.40q: steps %d, %d, %d; want %d, %d, %d",
 				tt.pattern, parse, simplify, compile, tt.parse, tt.simplify, tt.compile)
+		}
+	}
+}
+
+func TestLiteralStepsPinned(t *testing.T) {
+	for _, tt := range []struct {
+		pattern string
+		steps   int64
+	}{
+		{"a", 25},
+		{strings.Repeat("a", 1000), 1524},
+	} {
+		m := steps.New(1 << 62)
+		if _, err := (Budget{Meter: m}).Parse(tt.pattern, Literal); err != nil {
+			t.Fatal(err)
+		}
+		if m.Spent() != tt.steps {
+			t.Errorf("literal of %d runes: %d steps, want %d", len(tt.pattern), m.Spent(), tt.steps)
 		}
 	}
 }
@@ -86,8 +106,10 @@ func TestChargesPerUnit(t *testing.T) {
 		// each rune of a range under (?i) appends itself and the rune it folds to
 		{"rune of folded range", func(n int) string { return fmt.Sprintf(`(?i)[\x{400}-\x{%x}]`, 0x400+n-1) }, 32, 2},
 		{"unicode table", func(n int) string { return strings.Repeat(`\pL`, n) }, 8, 1000},
-		{"instruction", func(n int) string { return fmt.Sprintf(`a{%d}`, n) }, 100, 8},
-		{"pattern byte", func(n int) string { return strings.Repeat("a", n) }, 100, 12},
+		// 8 per instruction and at least 5 for the 40 bytes it takes in the
+		// array of the program
+		{"instruction", func(n int) string { return fmt.Sprintf(`a{%d}`, n) }, 100, 13},
+		{"pattern byte", func(n int) string { return strings.Repeat("a", n) }, 100, 17},
 	} {
 		small, large := growth(tt.build, tt.n)
 		if got := (large - small) / int64(tt.n); got < tt.perUnit {

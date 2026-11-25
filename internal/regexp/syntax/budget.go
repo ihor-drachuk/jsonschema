@@ -1,6 +1,10 @@
 package syntax
 
-import "github.com/santhosh-tekuri/jsonschema/v6/internal/steps"
+import (
+	"unsafe"
+
+	"github.com/santhosh-tekuri/jsonschema/v6/internal/steps"
+)
 
 // Budget bounds the work and the program of one regular expression. The
 // zero Budget charges nothing and keeps the limits of Go.
@@ -20,6 +24,29 @@ type Budget struct {
 	// limit of Go.
 	MaxRunes int64
 }
+
+// allocSteps is the cost of allocating n bytes, which the garbage collector
+// pays for later. Without it, parsing that allocates 27 bytes per step would
+// take 65 ns per step under GOGC=10 and a small heap, against 15 at GOGC=100.
+func allocSteps(n int64) int64 {
+	return n / 8
+}
+
+// chargeGrowth charges m for the array that append allocated, when a slice
+// of elements of size bytes grew from oldCap to newCap.
+func chargeGrowth(m *steps.Meter, oldCap, newCap int, size uintptr) {
+	if newCap != oldCap {
+		m.Charge(allocSteps(int64(newCap) * int64(size)))
+	}
+}
+
+// regexpSteps is the cost of allocating a Regexp.
+var regexpSteps = allocSteps(int64(unsafe.Sizeof(Regexp{})))
+
+// mapEntrySteps is the cost of a new key in a map from pointers to 8-byte
+// values, which grows by doubling groups of 8 slots of 17 bytes filled to
+// 7/8: about 40 bytes per key.
+var mapEntrySteps = allocSteps(40)
 
 // Parse is like the package function Parse within the limits of b. When
 // b.Meter runs out, Parse panics as steps.Meter.Charge does, and so do

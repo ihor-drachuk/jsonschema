@@ -6,6 +6,7 @@ package syntax
 
 import (
 	"unicode"
+	"unsafe"
 
 	"github.com/santhosh-tekuri/jsonschema/v6/internal/steps"
 )
@@ -180,7 +181,7 @@ func (c *compiler) runes(re *Regexp) []rune {
 	if r, ok := c.rune0Copies[re]; ok {
 		return r
 	}
-	c.meter.Charge(4)
+	c.meter.Charge(4 + mapEntrySteps + allocSteps(int64(len(re.Rune))*int64(unsafe.Sizeof(re.Rune[0]))))
 	if c.rune0Copies == nil {
 		c.rune0Copies = make(map[*Regexp][]rune)
 	}
@@ -195,7 +196,9 @@ func (c *compiler) inst(op InstOp) frag {
 	// regexp package, measured at 53-86 ns per instruction with the growth of Inst.
 	c.meter.Charge(8)
 	f := frag{i: uint32(len(c.p.Inst)), nullable: true}
+	instCap := cap(c.p.Inst)
 	c.p.Inst = append(c.p.Inst, Inst{Op: op})
+	chargeGrowth(c.meter, instCap, cap(c.p.Inst), unsafe.Sizeof(Inst{}))
 	return f
 }
 
