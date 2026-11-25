@@ -2,6 +2,8 @@
 // cost depends on its input stops after a fixed amount of work.
 package steps
 
+import "math"
+
 // Meter counts steps spent against a budget. Charge on a nil *Meter does
 // nothing, so that code without a budget passes nil. The other methods need
 // a Meter. A Meter is not safe for concurrent use.
@@ -24,18 +26,23 @@ func (m *Meter) Charge(n int64) {
 	if m == nil {
 		return
 	}
-	m.spent += n
+	if n > math.MaxInt64-m.spent {
+		m.spent = math.MaxInt64
+	} else {
+		m.spent += n
+	}
 	if m.spent > m.budget {
 		panic(exhausted{m})
 	}
 }
 
 // Run calls f, which charges m, and reports whether f finished within the
-// budget. Any other panic passes on.
+// budget. Any other panic, that of Charge on another Meter included, passes
+// on.
 func (m *Meter) Run(f func()) (ok bool) {
 	defer func() {
 		if r := recover(); r != nil {
-			if e, isExhausted := r.(exhausted); !isExhausted || e.m != m {
+			if e, stop := r.(exhausted); !stop || e.m != m {
 				panic(r)
 			}
 			ok = false
@@ -50,4 +57,9 @@ func (m *Meter) Run(f func()) (ok bool) {
 // Spent returns the steps charged so far.
 func (m *Meter) Spent() int64 {
 	return m.spent
+}
+
+// Budget returns the steps m allows.
+func (m *Meter) Budget() int64 {
+	return m.budget
 }

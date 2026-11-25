@@ -1,6 +1,9 @@
 package steps
 
-import "testing"
+import (
+	"math"
+	"testing"
+)
 
 func TestRunWithinBudget(t *testing.T) {
 	m := New(10)
@@ -55,4 +58,25 @@ func TestRunPassesOtherPanics(t *testing.T) {
 func TestNilMeterHasNoBudget(t *testing.T) {
 	var m *Meter
 	m.Charge(1 << 62)
+}
+
+func TestChargeSaturates(t *testing.T) {
+	m := New(math.MaxInt64 - 1)
+	if !m.Run(func() { m.Charge(math.MaxInt64 - 1) }) {
+		t.Fatal("Run reports exhaustion within the budget")
+	}
+	if m.Run(func() { m.Charge(math.MaxInt64) }) {
+		t.Fatal("an overflowing charge did not exhaust the meter")
+	}
+	if m.Spent() != math.MaxInt64 {
+		t.Fatalf("spent %d, want %d", m.Spent(), int64(math.MaxInt64))
+	}
+}
+
+func TestBudget(t *testing.T) {
+	m := New(10)
+	m.Run(func() { m.Charge(11) })
+	if m.Budget() != 10 || m.Spent() != 11 {
+		t.Fatalf("budget %d, spent %d, want 10 and 11", m.Budget(), m.Spent())
+	}
 }
