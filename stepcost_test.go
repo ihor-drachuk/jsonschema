@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -151,6 +153,82 @@ func formatProbes() []costProbe {
 	return probes
 }
 
+// patternOf returns a pattern of at most 512 bytes: prefix, unit repeated,
+// suffix and tail.
+func patternOf(prefix, unit, suffix, tail string) string {
+	n := (512 - len(prefix) - len(suffix) - len(tail)) / len(unit)
+	return prefix + strings.Repeat(unit, n) + suffix + tail
+}
+
+// nestedPattern returns a pattern of at most 512 bytes: prefix, then open
+// nested in itself as often as it fits, then tail.
+func nestedPattern(prefix, open, tail string) string {
+	n := (512 - len(prefix) - len(tail)) / (len(open) + 1)
+	return prefix + strings.Repeat(open, n) + strings.Repeat(")", n) + tail
+}
+
+// patternsOf returns 64 KiB of distinct patterns of patternOf, as JSON strings.
+func patternsOf(prefix, unit, suffix string) []string {
+	return quotedPatterns(func(tail string) string { return patternOf(prefix, unit, suffix, tail) })
+}
+
+// quotedPatterns returns 64 KiB of distinct patterns of build, as JSON strings.
+func quotedPatterns(build func(tail string) string) []string {
+	var quoted []string
+	size := 0
+	for i := 0; ; i++ {
+		q := strconv.Quote(build(fmt.Sprintf("%03d", i)))
+		if size+len(q)+16 > 64<<10 {
+			return quoted
+		}
+		size += len(q) + 16
+		quoted = append(quoted, q)
+	}
+}
+
+// regexProbes returns probes of values of the format regex that cost the most
+// to compile, 64 KiB of patterns each.
+func regexProbes() []costProbe {
+	families := []struct {
+		name  string
+		build func(tail string) string
+	}{
+		{"fold", func(tail string) string { return patternOf("(?i)[", "B-\U0001E942", "]", tail) }},
+		{"unicode", func(tail string) string { return patternOf("[", `\pC\pL`, "]", tail) }},
+		{"repeat", func(tail string) string { return patternOf("(?:", "()*", "){1000}", tail) }},
+		{"hoist", func(tail string) string { return nestedPattern("", "(?:a.", tail) }},
+		{"nested-literal", func(tail string) string { return nestedPattern("a", "(?:b", tail) }},
+		{"namedclass", func(tail string) string { return patternOf("[", "[:a", "]", tail) }},
+		{"factor", func(tail string) string { return patternOf("", "[ab]", "x|[ab][ab][ab]y", tail) }},
+	}
+	var probes []costProbe
+	for _, f := range families {
+		value := "[" + strings.Join(quotedPatterns(f.build), ",") + "]"
+		probes = append(probes, costProbe{"regex-" + f.name + "-64k", `{"items":{"format":"regex"}}`, func() string { return value }})
+	}
+	return probes
+}
+
+// worstPatternSchemas returns schemas of 64 KiB of patterns that cost the
+// most to compile.
+func worstPatternSchemas() map[string]string {
+	schemas := map[string]string{}
+	for _, f := range []struct{ name, prefix, unit, suffix string }{
+		{"fold", "(?i)[", "B-\U0001E942", "]"},
+		{"unicode", "[", `\pC\pL`, "]"},
+		{"repeat", "(?:", "()*", "){29}"},
+	} {
+		var items []string
+		for _, q := range patternsOf(f.prefix, f.unit, f.suffix) {
+			items = append(items, `{"pattern":`+q+`}`)
+		}
+		schemas["schema-"+f.name+"-64k"] = `{"allOf":[` + strings.Join(items, ",") + `]}`
+	}
+	recS, _ := recordSchema()
+	schemas["schema-records"] = recS
+	return schemas
+}
+
 func costProbes() []costProbe {
 	const MiB = 1 << 20
 	zeros := func() string { return arrayOf("0", MiB/2) }
@@ -167,7 +245,7 @@ func costProbes() []costProbe {
 	big := strings.Repeat("7", 990) + "e-999"
 	cycle := `{"$ref":"#/$defs/d","$defs":{"d":{"items":{"$ref":"#/$defs/d"},"anyOf":[{"$ref":"#/$defs/c"},true]},` +
 		`"c":{"allOf":[{"$ref":"#/$defs/c"}]}}}`
-	return append(formatProbes(), []costProbe{
+	return append(append(formatProbes(), regexProbes()...), []costProbe{
 		{"uniq-sign-8000", `{"uniqueItems":true}`, func() string { return signArraysText(8000, 16) }},
 		{"uniq-ints-100k", `{"uniqueItems":true}`, func() string { return intsArray(100000) }},
 		{"uneval-50k", `{"unevaluatedProperties":true,"allOf":[` + joinN(63, inner) + `]}`, func() string { return keysObject(50000) }},
@@ -206,6 +284,8 @@ func costProbes() []costProbe {
 		{"pattern-pL990-1000", `{"items":{"pattern":"^\\pL{990}"}}`, func() string { return arrayOf(`"`+strings.Repeat("a", 1000)+`"`, 1000) }},
 		{"pattern-pL0-400-1000", `{"items":{"pattern":"^\\pL{0,400}1$"}}`, func() string { return arrayOf(`"`+strings.Repeat("a", 400)+`1"`, 1000) }},
 		{"pattern-i18n-16k", `{"items":{"pattern":"^[\\pL\\pN ._-]{1,64}$"}}`, func() string { return arrayOf(`"`+strings.Repeat("a", 64)+`"`, 16000) }},
+		// a class of thousands of ranges, which a match searches per rune
+		{"pattern-bigclass-1m", `{"pattern":"^[\\pL\\pN\\pM\\pS\\pP]*$"}`, func() string { return `"` + strings.Repeat("ж", MiB/2-1) + `"` }},
 		{"propertynames-130k", `{"propertyNames":{"maxLength":20}}`, func() string { return keysObject(130000) }},
 		// every item fails c with a $ref cycle, and anyOf passes on true
 		{"refcycle-100k", cycle, func() string { return strings.Repeat("[", 100) + joinN(100000, "0") + strings.Repeat("]", 100) }},
@@ -411,6 +491,14 @@ var minProbeSteps = map[string]int64{
 	"refcycle-100k":                3650000,
 	"content-base64-1m":            524000,
 	"content-json-1m":              65000,
+	"regex-fold-64k":               4000000,
+	"regex-unicode-64k":            4000000,
+	"regex-repeat-64k":             4000000,
+	"regex-hoist-64k":              1750000,
+	"regex-nested-literal-64k":     650000,
+	"regex-namedclass-64k":         830000,
+	"regex-factor-64k":             610000,
+	"pattern-bigclass-1m":          1310000,
 }
 
 // TestStepCost prints, for every probe, the time per charged step in both
@@ -466,5 +554,50 @@ func TestStepCost(t *testing.T) {
 		fmt.Printf("%-22s %8d | %12d %9.2f | %12d %9.2f | %9.0fms%s %9.0fms%s\n", p.name, len(value),
 			spentRow[0], row[0], spentRow[1], row[1], float64(dB.Microseconds())/1000, mark(exB), float64(dD.Microseconds())/1000, mark(exD))
 	}
-	fmt.Printf("k (worst ns per step over runs of 1M steps or more) = %.2f; * = budget of 64M steps exhausted\n", worst)
+
+	// compiling schemas as a service does, with its pattern limits
+	compile := func(schema string, budget int64) (spent int64, stop string, d time.Duration) {
+		doc, err := UnmarshalJSON(strings.NewReader(schema))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := NewCompiler()
+		c.DefaultDraft(Draft2020)
+		c.UsePatternLimits(PatternLimits{MaxInst: 1 << 16, MaxRunes: 1 << 20, MaxSchemaBytes: 4 << 20})
+		if err := c.AddResource("http://probe/s.json", doc); err != nil {
+			t.Fatal(err)
+		}
+		m := NewMeter(budget)
+		start := time.Now()
+		_, err = c.CompileBudget("http://probe/s.json", m)
+		d = time.Since(start)
+		switch {
+		case errors.As(err, new(*BudgetError)):
+			stop = "*"
+		case errors.As(err, new(*PatternLimitError)):
+			stop = "L"
+		case err != nil:
+			t.Fatalf("%v", err)
+		}
+		return m.Spent(), stop, d
+	}
+	fmt.Printf("%-22s %8s | %12s %9s | %10s\n", "CompileBudget", "bytes", "steps", "ns/step", "64M")
+	schemas := worstPatternSchemas()
+	var names []string
+	for name := range schemas {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		spent, stop, d := compile(schemas[name], 4<<30)
+		perStep := float64(d.Nanoseconds()) / float64(max(spent, 1))
+		if spent >= 1<<20 {
+			worst = max(worst, perStep)
+		}
+		_, stop64, d64 := compile(schemas[name], budget)
+		fmt.Printf("%-22s %8d | %12d %9.2f%s | %9.0fms%s\n", name, len(schemas[name]), spent, perStep, stop,
+			float64(d64.Microseconds())/1000, stop64)
+	}
+	fmt.Printf("k (worst ns per step over runs of 1M steps or more) = %.2f; * = budget of 64M steps exhausted; "+
+		"L = pattern limits reached\n", worst)
 }
