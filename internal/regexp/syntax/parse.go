@@ -141,6 +141,8 @@ type parser struct {
 	repeats     int64             // product of all repetitions seen
 	height      map[*Regexp]int   // regexp height, for height limit check
 	size        map[*Regexp]int64 // regexp compiled size, for size limit check
+	maxSize     int64             // limit of the compiled size, at most the package constant maxSize
+	maxRunes    int               // limit of numRunes, at most the package constant maxRunes
 }
 
 func (p *parser) newRegexp(op Op) *Regexp {
@@ -165,7 +167,7 @@ func (p *parser) reuse(re *Regexp) {
 }
 
 func (p *parser) checkLimits(re *Regexp) {
-	if p.numRunes > maxRunes {
+	if p.numRunes > p.maxRunes {
 		panic(ErrLarge)
 	}
 	p.checkSize(re)
@@ -190,13 +192,13 @@ func (p *parser) checkSize(re *Regexp) {
 			if n <= 0 {
 				n = 1
 			}
-			if int64(n) > maxSize/p.repeats {
-				p.repeats = maxSize
+			if int64(n) > p.maxSize/p.repeats {
+				p.repeats = p.maxSize
 			} else {
 				p.repeats *= int64(n)
 			}
 		}
-		if int64(p.numRegexp) < maxSize/p.repeats {
+		if int64(p.numRegexp) < p.maxSize/p.repeats {
 			return
 		}
 
@@ -209,7 +211,18 @@ func (p *parser) checkSize(re *Regexp) {
 		}
 	}
 
-	if p.calcSize(re, true) > maxSize {
+	if p.calcSize(re, true) > p.maxSize {
+		panic(ErrLarge)
+	}
+}
+
+// checkFinalSize checks the size of the whole parse tree re. The sizes that
+// checkSize keeps can be too small: maybeConcat appends to a literal whose
+// size is already kept, and checkSize starts only when the parser has made
+// enough nodes, so that x(?:aaaa…){1000} could make millions of instructions.
+func (p *parser) checkFinalSize(re *Regexp) {
+	p.size = make(map[*Regexp]int64)
+	if p.calcSize(re, true) > p.maxSize {
 		panic(ErrLarge)
 	}
 }
@@ -890,10 +903,19 @@ func literalRegexp(s string, flags Flags) *Regexp {
 // Flags, and returns a regular expression parse tree. The syntax is
 // described in the top-level comment.
 func Parse(s string, flags Flags) (*Regexp, error) {
-	return parse(s, flags)
+	return parse(s, flags, Budget{})
 }
 
-func parse(s string, flags Flags) (_ *Regexp, err error) {
+func parse(s string, flags Flags, b Budget) (_ *Regexp, err error) {
+	var p parser
+	p.maxSize = maxSize
+	if b.MaxSize > 0 && b.MaxSize < maxSize {
+		p.maxSize = b.MaxSize
+	}
+	p.maxRunes = maxRunes
+	if b.MaxRunes > 0 && b.MaxRunes < maxRunes {
+		p.maxRunes = int(b.MaxRunes)
+	}
 	defer func() {
 		switch r := recover(); r {
 		default:
@@ -912,12 +934,16 @@ func parse(s string, flags Flags) (_ *Regexp, err error) {
 		if err := checkUTF8(s); err != nil {
 			return nil, err
 		}
-		return literalRegexp(s, flags), nil
+		re := literalRegexp(s, flags)
+		if len(re.Rune) > p.maxRunes {
+			panic(ErrLarge)
+		}
+		p.checkFinalSize(re)
+		return re, nil
 	}
 
 	// Otherwise, must do real work.
 	var (
-		p          parser
 		c          rune
 		op         Op
 		lastRepeat string
@@ -1098,6 +1124,7 @@ func parse(s string, flags Flags) (_ *Regexp, err error) {
 	if n != 1 {
 		return nil, &Error{ErrMissingParen, s}
 	}
+	p.checkFinalSize(p.stack[0])
 	return p.stack[0], nil
 }
 
