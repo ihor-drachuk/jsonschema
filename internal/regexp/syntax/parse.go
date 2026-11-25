@@ -10,11 +10,14 @@
 package syntax
 
 import (
+	"math/bits"
 	"sort"
 	"strings"
 	"sync"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/santhosh-tekuri/jsonschema/v6/internal/steps"
 )
 
 // An Error describes a failure to parse a regular expression
@@ -143,9 +146,13 @@ type parser struct {
 	size        map[*Regexp]int64 // regexp compiled size, for size limit check
 	maxSize     int64             // limit of the compiled size, at most the package constant maxSize
 	maxRunes    int               // limit of numRunes, at most the package constant maxRunes
+	meter       *steps.Meter      // charged for the work of parsing; nil: no budget
 }
 
 func (p *parser) newRegexp(op Op) *Regexp {
+	// 2 steps also pay for the walks of each node by MaxCap and CapNames, and by
+	// checkHeight when it starts to track heights.
+	p.meter.Charge(2)
 	re := p.free
 	if re != nil {
 		p.free = re.Sub0[0]
@@ -228,6 +235,7 @@ func (p *parser) checkFinalSize(re *Regexp) {
 }
 
 func (p *parser) calcSize(re *Regexp, force bool) int64 {
+	p.meter.Charge(4) // a map lookup and a store, ~40-50 ns
 	if !force {
 		if size, ok := p.size[re]; ok {
 			return size
@@ -289,6 +297,7 @@ func (p *parser) checkHeight(re *Regexp) {
 }
 
 func (p *parser) calcHeight(re *Regexp, force bool) int {
+	p.meter.Charge(4)
 	if !force {
 		if h, ok := p.height[re]; ok {
 			return h
@@ -367,6 +376,9 @@ func (p *parser) maybeConcat(r rune, flags Flags) bool {
 	}
 
 	// Push re1 into re2.
+	// We charge by the length of re1, because a(?:b(?:c…)) copies the literal
+	// again at every level, so that the work grows with the square of the pattern.
+	p.meter.Charge(1 + int64(len(re1.Rune))/16)
 	re2.Rune = append(re2.Rune, re1.Rune...)
 
 	// Reuse re1 if possible.
@@ -384,24 +396,27 @@ func (p *parser) maybeConcat(r rune, flags Flags) bool {
 
 // literal pushes a literal regexp for the rune r on the stack.
 func (p *parser) literal(r rune) {
+	p.meter.Charge(1)
 	re := p.newRegexp(OpLiteral)
 	re.Flags = p.flags
 	if p.flags&FoldCase != 0 {
-		r = minFoldRune(r)
+		r = minFoldRune(r, p.meter)
 	}
 	re.Rune0[0] = r
 	re.Rune = re.Rune0[:1]
 	p.push(re)
 }
 
-// minFoldRune returns the minimum rune fold-equivalent to r.
-func minFoldRune(r rune) rune {
+// minFoldRune returns the minimum rune fold-equivalent to r, charging meter
+// 1 per unicode.SimpleFold.
+func minFoldRune(r rune, meter *steps.Meter) rune {
 	if r < minFold || r > maxFold {
 		return r
 	}
 	m := r
 	r0 := r
 	for r = unicode.SimpleFold(r); r != r0; r = unicode.SimpleFold(r) {
+		meter.Charge(1)
 		m = min(m, r)
 	}
 	return m
@@ -451,7 +466,7 @@ func (p *parser) repeat(op Op, min, max int, before, after, lastRepeat string) (
 	p.stack[n-1] = re
 	p.checkLimits(re)
 
-	if op == OpRepeat && (min >= 2 || max >= 2) && !repeatIsValid(re, 1000) {
+	if op == OpRepeat && (min >= 2 || max >= 2) && !repeatIsValid(re, 1000, p.meter) {
 		return "", &Error{ErrInvalidRepeatSize, before[:len(before)-len(after)]}
 	}
 
@@ -467,7 +482,8 @@ func (p *parser) repeat(op Op, min, max int, before, after, lastRepeat string) (
 // We avoid this by only calling repeatIsValid when min or max >= 2.
 // In that case the depth of any >= 2 nesting can only get to 9 without
 // triggering a parse error, so each subtree can only be rewalked 9 times.
-func repeatIsValid(re *Regexp, n int) bool {
+func repeatIsValid(re *Regexp, n int, meter *steps.Meter) bool {
+	meter.Charge(1)
 	if re.Op == OpRepeat {
 		m := re.Max
 		if m == 0 {
@@ -484,7 +500,7 @@ func repeatIsValid(re *Regexp, n int) bool {
 		}
 	}
 	for _, sub := range re.Sub {
-		if !repeatIsValid(sub, n) {
+		if !repeatIsValid(sub, n, meter) {
 			return false
 		}
 	}
@@ -525,7 +541,7 @@ func (p *parser) alternate() *Regexp {
 	// Make sure top class is clean.
 	// All the others already are (see swapVerticalBar).
 	if len(subs) > 0 {
-		cleanAlt(subs[len(subs)-1])
+		cleanAlt(subs[len(subs)-1], p.meter)
 	}
 
 	// Empty alternate is special case
@@ -538,10 +554,10 @@ func (p *parser) alternate() *Regexp {
 }
 
 // cleanAlt cleans re for eventual inclusion in an alternation.
-func cleanAlt(re *Regexp) {
+func cleanAlt(re *Regexp, meter *steps.Meter) {
 	switch re.Op {
 	case OpCharClass:
-		re.Rune = cleanClass(&re.Rune)
+		re.Rune = cleanClass(&re.Rune, meter)
 		if len(re.Rune) == 2 && re.Rune[0] == 0 && re.Rune[1] == unicode.MaxRune {
 			re.Rune = nil
 			re.Op = OpAnyChar
@@ -572,9 +588,13 @@ func (p *parser) collapse(subs []*Regexp, op Op) *Regexp {
 	re.Sub = re.Sub0[:0]
 	for _, sub := range subs {
 		if sub.Op == op {
+			// We charge per hoisted subexpression, because (?:(?:(?:a.)b.)c.)…
+			// hoists those of every level again.
+			p.meter.Charge(int64(len(sub.Sub)))
 			re.Sub = append(re.Sub, sub.Sub...)
 			p.reuse(sub)
 		} else {
+			p.meter.Charge(1)
 			re.Sub = append(re.Sub, sub)
 		}
 	}
@@ -608,6 +628,7 @@ func (p *parser) factor(sub []*Regexp) []*Regexp {
 	if len(sub) < 2 {
 		return sub
 	}
+	p.meter.Charge(4 * int64(len(sub))) // each of the four rounds below visits every sub
 
 	// Round 1: Factor out common literal prefixes.
 	var str []rune
@@ -630,6 +651,7 @@ func (p *parser) factor(sub []*Regexp) []*Regexp {
 				for same < len(str) && same < len(istr) && str[same] == istr[same] {
 					same++
 				}
+				p.meter.Charge(1 + int64(same)/8)
 				if same > 0 {
 					// Matches at least one rune in current range.
 					// Keep going around.
@@ -653,6 +675,7 @@ func (p *parser) factor(sub []*Regexp) []*Regexp {
 			// Construct factored form: prefix(suffix1|suffix2|...)
 			prefix := p.newRegexp(OpLiteral)
 			prefix.Flags = strflags
+			p.meter.Charge(int64(len(str)) / 16)
 			prefix.Rune = append(prefix.Rune[:0], str...)
 
 			for j := start; j < i; j++ {
@@ -693,7 +716,7 @@ func (p *parser) factor(sub []*Regexp) []*Regexp {
 		var ifirst *Regexp
 		if i < len(sub) {
 			ifirst = p.leadingRegexp(sub[i])
-			if first != nil && first.Equal(ifirst) &&
+			if first != nil && equal(first, ifirst, p.meter) &&
 				// first must be a character class OR a fixed repeat of a character class.
 				(isCharClass(first) || (first.Op == OpRepeat && first.Min == first.Max && isCharClass(first.Sub[0]))) {
 				continue
@@ -762,10 +785,10 @@ func (p *parser) factor(sub []*Regexp) []*Regexp {
 			sub[start], sub[max] = sub[max], sub[start]
 
 			for j := start + 1; j < i; j++ {
-				mergeCharClass(sub[start], sub[j])
+				mergeCharClass(sub[start], sub[j], p.meter)
 				p.reuse(sub[j])
 			}
-			cleanAlt(sub[start])
+			cleanAlt(sub[start], p.meter)
 			out = append(out, sub[start])
 		}
 
@@ -806,6 +829,7 @@ func (p *parser) leadingString(re *Regexp) ([]rune, Flags) {
 // removeLeadingString removes the first n leading runes
 // from the beginning of re. It returns the replacement for re.
 func (p *parser) removeLeadingString(re *Regexp, n int) *Regexp {
+	p.meter.Charge(1 + int64(len(re.Rune))/16 + int64(len(re.Sub))/4)
 	if re.Op == OpConcat && len(re.Sub) > 0 {
 		// Removing a leading string in a concatenation
 		// might simplify the concatenation.
@@ -860,6 +884,9 @@ func (p *parser) leadingRegexp(re *Regexp) *Regexp {
 // It returns the replacement for re.
 // If reuse is true, it passes the removed regexp (if no longer needed) to p.reuse.
 func (p *parser) removeLeadingRegexp(re *Regexp, reuse bool) *Regexp {
+	// We charge by the length of re.Sub, because [ab][ab]…x|[ab][ab]…y copies
+	// it again at every level of factoring.
+	p.meter.Charge(1 + int64(len(re.Sub))/4)
 	if re.Op == OpConcat && len(re.Sub) > 0 {
 		if reuse {
 			p.reuse(re.Sub[0])
@@ -916,7 +943,9 @@ func parse(s string, flags Flags, b Budget) (_ *Regexp, err error) {
 	if b.MaxRunes > 0 && b.MaxRunes < maxRunes {
 		p.maxRunes = int(b.MaxRunes)
 	}
+	p.meter = b.Meter
 	defer func() {
+		// the panic of an exhausted meter passes on through default
 		switch r := recover(); r {
 		default:
 			panic(r)
@@ -928,6 +957,9 @@ func parse(s string, flags Flags, b Budget) (_ *Regexp, err error) {
 			err = &Error{Code: ErrNestingDepth, Expr: s}
 		}
 	}()
+	// This one charge pays for all the loops that read the pattern once: runes,
+	// escapes, flags, names, numbers and the UTF-8 checks, which charge nothing.
+	p.meter.Charge(1 + int64(len(s)))
 
 	if flags&Literal != 0 {
 		// Trivial parser for literal string.
@@ -1339,7 +1371,8 @@ func isCharClass(re *Regexp) bool {
 }
 
 // does re match r?
-func matchRune(re *Regexp, r rune) bool {
+func matchRune(re *Regexp, r rune, meter *steps.Meter) bool {
+	meter.Charge(1 + int64(len(re.Rune))/16)
 	switch re.Op {
 	case OpLiteral:
 		return len(re.Rune) == 1 && re.Rune[0] == r
@@ -1374,21 +1407,22 @@ func (p *parser) parseVerticalBar() {
 // mergeCharClass makes dst = dst|src.
 // The caller must ensure that dst.Op >= src.Op,
 // to reduce the amount of copying.
-func mergeCharClass(dst, src *Regexp) {
+func mergeCharClass(dst, src *Regexp, meter *steps.Meter) {
+	meter.Charge(1)
 	switch dst.Op {
 	case OpAnyChar:
 		// src doesn't add anything.
 	case OpAnyCharNotNL:
 		// src might add \n
-		if matchRune(src, '\n') {
+		if matchRune(src, '\n', meter) {
 			dst.Op = OpAnyChar
 		}
 	case OpCharClass:
 		// src is simpler, so either literal or char class
 		if src.Op == OpLiteral {
-			dst.Rune = appendLiteral(dst.Rune, src.Rune[0], src.Flags)
+			dst.Rune = appendLiteral(dst.Rune, src.Rune[0], src.Flags, meter)
 		} else {
-			dst.Rune = appendClass(dst.Rune, src.Rune)
+			dst.Rune = appendClass(dst.Rune, src.Rune, meter)
 		}
 	case OpLiteral:
 		// both literal
@@ -1396,8 +1430,8 @@ func mergeCharClass(dst, src *Regexp) {
 			break
 		}
 		dst.Op = OpCharClass
-		dst.Rune = appendLiteral(dst.Rune[:0], dst.Rune[0], dst.Flags)
-		dst.Rune = appendLiteral(dst.Rune, src.Rune[0], src.Flags)
+		dst.Rune = appendLiteral(dst.Rune[:0], dst.Rune[0], dst.Flags, meter)
+		dst.Rune = appendLiteral(dst.Rune, src.Rune[0], src.Flags, meter)
 	}
 }
 
@@ -1416,7 +1450,7 @@ func (p *parser) swapVerticalBar() bool {
 			re1, re3 = re3, re1
 			p.stack[n-3] = re3
 		}
-		mergeCharClass(re3, re1)
+		mergeCharClass(re3, re1, p.meter)
 		p.reuse(re1)
 		p.stack = p.stack[:n-1]
 		return true
@@ -1429,7 +1463,7 @@ func (p *parser) swapVerticalBar() bool {
 			if n >= 3 {
 				// Now out of reach.
 				// Clean opportunistically.
-				cleanAlt(p.stack[n-3])
+				cleanAlt(p.stack[n-3], p.meter)
 			}
 			p.stack[n-2] = re1
 			p.stack[n-1] = re2
@@ -1634,9 +1668,13 @@ func (p *parser) parseNamedClass(s string, r []rune) (out []rune, rest string, e
 	}
 
 	i := strings.Index(s[2:], ":]")
+	// We charge the bytes searched, because a miss reads to the end of the
+	// pattern, so that [[:[:[:… reads it once per [:.
 	if i < 0 {
+		p.meter.Charge(1 + int64(len(s))/8)
 		return
 	}
+	p.meter.Charge(1 + int64(i)/8)
 	i += 2
 	name, s := s[0:i+2], s[i+2:]
 	g := posixGroup[name]
@@ -1649,19 +1687,19 @@ func (p *parser) parseNamedClass(s string, r []rune) (out []rune, rest string, e
 func (p *parser) appendGroup(r []rune, g charGroup) []rune {
 	if p.flags&FoldCase == 0 {
 		if g.sign < 0 {
-			r = appendNegatedClass(r, g.class)
+			r = appendNegatedClass(r, g.class, p.meter)
 		} else {
-			r = appendClass(r, g.class)
+			r = appendClass(r, g.class, p.meter)
 		}
 	} else {
 		tmp := p.tmpClass[:0]
-		tmp = appendFoldedClass(tmp, g.class)
+		tmp = appendFoldedClass(tmp, g.class, p.meter)
 		p.tmpClass = tmp
-		tmp = cleanClass(&p.tmpClass)
+		tmp = cleanClass(&p.tmpClass, p.meter)
 		if g.sign < 0 {
-			r = appendNegatedClass(r, tmp)
+			r = appendNegatedClass(r, tmp, p.meter)
 		} else {
-			r = appendClass(r, tmp)
+			r = appendClass(r, tmp, p.meter)
 		}
 	}
 	return r
@@ -1841,23 +1879,23 @@ func (p *parser) parseUnicodeClass(s string, r []rune) (out []rune, rest string,
 
 	if p.flags&FoldCase == 0 || fold == nil {
 		if sign > 0 {
-			r = appendTable(r, tab)
+			r = appendTable(r, tab, p.meter)
 		} else {
-			r = appendNegatedTable(r, tab)
+			r = appendNegatedTable(r, tab, p.meter)
 		}
 	} else {
 		// Merge and clean tab and fold in a temporary buffer.
 		// This is necessary for the negative case and just tidy
 		// for the positive case.
 		tmp := p.tmpClass[:0]
-		tmp = appendTable(tmp, tab)
-		tmp = appendTable(tmp, fold)
+		tmp = appendTable(tmp, tab, p.meter)
+		tmp = appendTable(tmp, fold, p.meter)
 		p.tmpClass = tmp
-		tmp = cleanClass(&p.tmpClass)
+		tmp = cleanClass(&p.tmpClass, p.meter)
 		if sign > 0 {
-			r = appendClass(r, tmp)
+			r = appendClass(r, tmp, p.meter)
 		} else {
-			r = appendNegatedClass(r, tmp)
+			r = appendNegatedClass(r, tmp, p.meter)
 		}
 	}
 	return r, t, nil
@@ -1941,18 +1979,18 @@ func (p *parser) parseClass(s string) (rest string, err error) {
 			}
 		}
 		if p.flags&FoldCase == 0 {
-			class = appendRange(class, lo, hi)
+			class = appendRange(class, lo, hi, p.meter)
 		} else {
-			class = appendFoldedRange(class, lo, hi)
+			class = appendFoldedRange(class, lo, hi, p.meter)
 		}
 	}
 	t = t[1:] // chop ]
 
 	// Use &re.Rune instead of &class to avoid allocation.
 	re.Rune = class
-	class = cleanClass(&re.Rune)
+	class = cleanClass(&re.Rune, p.meter)
 	if sign < 0 {
-		class = negateClass(class)
+		class = negateClass(class, p.meter)
 	}
 	re.Rune = class
 	p.push(re)
@@ -1961,7 +1999,9 @@ func (p *parser) parseClass(s string) (rest string, err error) {
 
 // cleanClass sorts the ranges (pairs of elements of r),
 // merges them, and eliminates duplicates.
-func cleanClass(rp *[]rune) []rune {
+func cleanClass(rp *[]rune, meter *steps.Meter) []rune {
+	n := len(*rp) / 2
+	meter.Charge(int64(n)*int64(bits.Len(uint(n))) + 1)
 
 	// Sort by lo increasing, hi decreasing to break ties.
 	sort.Sort(ranges{rp})
@@ -2008,15 +2048,19 @@ func inCharClass(r rune, class []rune) bool {
 }
 
 // appendLiteral returns the result of appending the literal x to the class r.
-func appendLiteral(r []rune, x rune, flags Flags) []rune {
+func appendLiteral(r []rune, x rune, flags Flags, meter *steps.Meter) []rune {
 	if flags&FoldCase != 0 {
-		return appendFoldedRange(r, x, x)
+		return appendFoldedRange(r, x, x, meter)
 	}
-	return appendRange(r, x, x)
+	return appendRange(r, x, x, meter)
 }
 
 // appendRange returns the result of appending the range lo-hi to the class r.
-func appendRange(r []rune, lo, hi rune) []rune {
+func appendRange(r []rune, lo, hi rune, meter *steps.Meter) []rune {
+	// Folding, tables, negation and merging of classes all append through
+	// here, so one step per call pays for them. Each call from the loop of
+	// appendFoldedRange takes 9.1 ns with its SimpleFold.
+	meter.Charge(1)
 	// Expand last range or next to last range if it overlaps or abuts.
 	// Checking two ranges helps when appending case-folded
 	// alphabets, so that one range can be expanding A-Z and the
@@ -2049,33 +2093,33 @@ const (
 
 // appendFoldedRange returns the result of appending the range lo-hi
 // and its case folding-equivalent runes to the class r.
-func appendFoldedRange(r []rune, lo, hi rune) []rune {
+func appendFoldedRange(r []rune, lo, hi rune, meter *steps.Meter) []rune {
 	// Optimizations.
 	if lo <= minFold && hi >= maxFold {
 		// Range is full: folding can't add more.
-		return appendRange(r, lo, hi)
+		return appendRange(r, lo, hi, meter)
 	}
 	if hi < minFold || lo > maxFold {
 		// Range is outside folding possibilities.
-		return appendRange(r, lo, hi)
+		return appendRange(r, lo, hi, meter)
 	}
 	if lo < minFold {
 		// [lo, minFold-1] needs no folding.
-		r = appendRange(r, lo, minFold-1)
+		r = appendRange(r, lo, minFold-1, meter)
 		lo = minFold
 	}
 	if hi > maxFold {
 		// [maxFold+1, hi] needs no folding.
-		r = appendRange(r, maxFold+1, hi)
+		r = appendRange(r, maxFold+1, hi, meter)
 		hi = maxFold
 	}
 
 	// Brute force. Depend on appendRange to coalesce ranges on the fly.
 	for c := lo; c <= hi; c++ {
-		r = appendRange(r, c, c)
+		r = appendRange(r, c, c, meter)
 		f := unicode.SimpleFold(c)
 		for f != c {
-			r = appendRange(r, f, f)
+			r = appendRange(r, f, f, meter)
 			f = unicode.SimpleFold(f)
 		}
 	}
@@ -2084,78 +2128,98 @@ func appendFoldedRange(r []rune, lo, hi rune) []rune {
 
 // appendClass returns the result of appending the class x to the class r.
 // It assume x is clean.
-func appendClass(r []rune, x []rune) []rune {
+func appendClass(r []rune, x []rune, meter *steps.Meter) []rune {
 	for i := 0; i < len(x); i += 2 {
-		r = appendRange(r, x[i], x[i+1])
+		r = appendRange(r, x[i], x[i+1], meter)
 	}
 	return r
 }
 
 // appendFoldedClass returns the result of appending the case folding of the class x to the class r.
-func appendFoldedClass(r []rune, x []rune) []rune {
+func appendFoldedClass(r []rune, x []rune, meter *steps.Meter) []rune {
 	for i := 0; i < len(x); i += 2 {
-		r = appendFoldedRange(r, x[i], x[i+1])
+		r = appendFoldedRange(r, x[i], x[i+1], meter)
 	}
 	return r
 }
 
 // appendNegatedClass returns the result of appending the negation of the class x to the class r.
 // It assumes x is clean.
-func appendNegatedClass(r []rune, x []rune) []rune {
+func appendNegatedClass(r []rune, x []rune, meter *steps.Meter) []rune {
+	meter.Charge(1 + int64(len(x))/16)
 	nextLo := '\u0000'
 	for i := 0; i < len(x); i += 2 {
 		lo, hi := x[i], x[i+1]
 		if nextLo <= lo-1 {
-			r = appendRange(r, nextLo, lo-1)
+			r = appendRange(r, nextLo, lo-1, meter)
 		}
 		nextLo = hi + 1
 	}
 	if nextLo <= unicode.MaxRune {
-		r = appendRange(r, nextLo, unicode.MaxRune)
+		r = appendRange(r, nextLo, unicode.MaxRune, meter)
 	}
 	return r
 }
 
+// tableSteps is the cost of the loops of appendTable and appendNegatedTable
+// over x beyond appendRange: 1 per entry, and 1 per rune of an entry with a stride.
+func tableSteps(x *unicode.RangeTable) int64 {
+	n := int64(len(x.R16) + len(x.R32))
+	for _, xr := range x.R16 {
+		if xr.Stride != 1 {
+			n += int64((xr.Hi - xr.Lo) / xr.Stride)
+		}
+	}
+	for _, xr := range x.R32 {
+		if xr.Stride != 1 {
+			n += int64((xr.Hi - xr.Lo) / xr.Stride)
+		}
+	}
+	return n
+}
+
 // appendTable returns the result of appending x to the class r.
-func appendTable(r []rune, x *unicode.RangeTable) []rune {
+func appendTable(r []rune, x *unicode.RangeTable, meter *steps.Meter) []rune {
+	meter.Charge(tableSteps(x))
 	for _, xr := range x.R16 {
 		lo, hi, stride := rune(xr.Lo), rune(xr.Hi), rune(xr.Stride)
 		if stride == 1 {
-			r = appendRange(r, lo, hi)
+			r = appendRange(r, lo, hi, meter)
 			continue
 		}
 		for c := lo; c <= hi; c += stride {
-			r = appendRange(r, c, c)
+			r = appendRange(r, c, c, meter)
 		}
 	}
 	for _, xr := range x.R32 {
 		lo, hi, stride := rune(xr.Lo), rune(xr.Hi), rune(xr.Stride)
 		if stride == 1 {
-			r = appendRange(r, lo, hi)
+			r = appendRange(r, lo, hi, meter)
 			continue
 		}
 		for c := lo; c <= hi; c += stride {
-			r = appendRange(r, c, c)
+			r = appendRange(r, c, c, meter)
 		}
 	}
 	return r
 }
 
 // appendNegatedTable returns the result of appending the negation of x to the class r.
-func appendNegatedTable(r []rune, x *unicode.RangeTable) []rune {
+func appendNegatedTable(r []rune, x *unicode.RangeTable, meter *steps.Meter) []rune {
+	meter.Charge(tableSteps(x))
 	nextLo := '\u0000' // lo end of next class to add
 	for _, xr := range x.R16 {
 		lo, hi, stride := rune(xr.Lo), rune(xr.Hi), rune(xr.Stride)
 		if stride == 1 {
 			if nextLo <= lo-1 {
-				r = appendRange(r, nextLo, lo-1)
+				r = appendRange(r, nextLo, lo-1, meter)
 			}
 			nextLo = hi + 1
 			continue
 		}
 		for c := lo; c <= hi; c += stride {
 			if nextLo <= c-1 {
-				r = appendRange(r, nextLo, c-1)
+				r = appendRange(r, nextLo, c-1, meter)
 			}
 			nextLo = c + 1
 		}
@@ -2164,27 +2228,28 @@ func appendNegatedTable(r []rune, x *unicode.RangeTable) []rune {
 		lo, hi, stride := rune(xr.Lo), rune(xr.Hi), rune(xr.Stride)
 		if stride == 1 {
 			if nextLo <= lo-1 {
-				r = appendRange(r, nextLo, lo-1)
+				r = appendRange(r, nextLo, lo-1, meter)
 			}
 			nextLo = hi + 1
 			continue
 		}
 		for c := lo; c <= hi; c += stride {
 			if nextLo <= c-1 {
-				r = appendRange(r, nextLo, c-1)
+				r = appendRange(r, nextLo, c-1, meter)
 			}
 			nextLo = c + 1
 		}
 	}
 	if nextLo <= unicode.MaxRune {
-		r = appendRange(r, nextLo, unicode.MaxRune)
+		r = appendRange(r, nextLo, unicode.MaxRune, meter)
 	}
 	return r
 }
 
 // negateClass overwrites r and returns r's negation.
 // It assumes the class r is already clean.
-func negateClass(r []rune) []rune {
+func negateClass(r []rune, meter *steps.Meter) []rune {
+	meter.Charge(1 + int64(len(r))/16)
 	nextLo := '\u0000' // lo end of next class to add
 	w := 0             // write index
 	for i := 0; i < len(r); i += 2 {

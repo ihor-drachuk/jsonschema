@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+
+	"github.com/santhosh-tekuri/jsonschema/v6/internal/steps"
 )
 
 // A Regexp is a node in a regular expression syntax tree.
@@ -62,9 +64,16 @@ const opPseudo Op = 128 // where pseudo-ops start
 
 // Equal reports whether x and y have identical structure.
 func (x *Regexp) Equal(y *Regexp) bool {
+	return equal(x, y, nil)
+}
+
+// equal is Equal charging m: 1 per pair of nodes compared, plus 1 per 16
+// runes of the node of x.
+func equal(x, y *Regexp, m *steps.Meter) bool {
 	if x == nil || y == nil {
 		return x == y
 	}
+	m.Charge(1 + int64(len(x.Rune))/16)
 	if x.Op != y.Op {
 		return false
 	}
@@ -79,20 +88,20 @@ func (x *Regexp) Equal(y *Regexp) bool {
 		return x.Flags&FoldCase == y.Flags&FoldCase && slices.Equal(x.Rune, y.Rune)
 
 	case OpAlternate, OpConcat:
-		return slices.EqualFunc(x.Sub, y.Sub, (*Regexp).Equal)
+		return slices.EqualFunc(x.Sub, y.Sub, func(a, b *Regexp) bool { return equal(a, b, m) })
 
 	case OpStar, OpPlus, OpQuest:
-		if x.Flags&NonGreedy != y.Flags&NonGreedy || !x.Sub[0].Equal(y.Sub[0]) {
+		if x.Flags&NonGreedy != y.Flags&NonGreedy || !equal(x.Sub[0], y.Sub[0], m) {
 			return false
 		}
 
 	case OpRepeat:
-		if x.Flags&NonGreedy != y.Flags&NonGreedy || x.Min != y.Min || x.Max != y.Max || !x.Sub[0].Equal(y.Sub[0]) {
+		if x.Flags&NonGreedy != y.Flags&NonGreedy || x.Min != y.Min || x.Max != y.Max || !equal(x.Sub[0], y.Sub[0], m) {
 			return false
 		}
 
 	case OpCapture:
-		if x.Cap != y.Cap || x.Name != y.Name || !x.Sub[0].Equal(y.Sub[0]) {
+		if x.Cap != y.Cap || x.Name != y.Name || !equal(x.Sub[0], y.Sub[0], m) {
 			return false
 		}
 	}

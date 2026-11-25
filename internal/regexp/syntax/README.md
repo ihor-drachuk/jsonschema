@@ -8,3 +8,30 @@ Edits to the copied files:
 - `budget.go` is new: `Budget` bounds the size of the program and the runes of the parse tree of one pattern below the limits of Go, and `Budget.Parse` parses within them. `parser` has `maxSize` and `maxRunes` fields in place of the constants.
 - `parse.go`: `parse` checks the size of the whole parse tree before it returns, by the new `checkFinalSize`. The sizes that `checkSize` keeps while parsing can be too small, because `maybeConcat` appends runes to a literal whose size is kept, and `checkSize` starts only after enough nodes are made. So the standard library accepts `x(?:a…){1000}` with a literal of 8000 runes, a pattern of 8 KB, and compiles it to 8 million instructions, about 900 MB, beyond its own limit of 3.3 million. This copy rejects it with `ErrLarge`.
 - `stdlib_test.go` and `size_test.go` are new.
+- Parsing, simplifying and compiling charge `Budget.Meter`, a `steps.Meter` of the module, so that their time is bounded by the steps they charge, about 12 ns per step at most on the patterns of `steptime_test.go`. `Budget.Simplify` and `Budget.Compile` are `Regexp.Simplify` and `Compile` with a meter. When the meter runs out, the charge panics, and the panic passes through the recover of `parse`, so that an exhausted budget never comes back as the error of an invalid expression. The charges:
+
+  | Work | Steps |
+  |---|---|
+  | `parse`, for each loop that reads the pattern once | 1 + its length in bytes |
+  | `literal` | 1 |
+  | `minFoldRune` | 1 per `unicode.SimpleFold` |
+  | `newRegexp`, also for the walks of each node by `MaxCap`, `CapNames` and `checkHeight` | 2 |
+  | `maybeConcat` merge of literals | 1 per 16 runes appended, plus 1 |
+  | `collapse` | 1 per subexpression appended, hoisted ones included |
+  | `calcSize`, `calcHeight` | 4 per call |
+  | `repeatIsValid` | 1 per call |
+  | `factor` | 4 per subexpression, 1 per 8 runes of a common prefix compared, 1 per 16 runes copied |
+  | `removeLeadingString`, `removeLeadingRegexp` | 1 per call, 1 per 16 runes, 1 per 4 subexpressions |
+  | `equal`, which is `Regexp.Equal` with a meter | 1 per pair of nodes, 1 per 16 runes |
+  | `mergeCharClass`, `matchRune` | 1, and 1 per 16 runes |
+  | `appendRange`, through which folding, tables, negation and merging append | 1 per call |
+  | `appendTable`, `appendNegatedTable` | 1 per table entry, 1 per rune of an entry with a stride |
+  | `appendNegatedClass`, `negateClass` | 1 per 16 runes, plus 1 |
+  | `cleanClass`, before it sorts n ranges | n·⌈log₂ n⌉ + 1 |
+  | `parseNamedClass`, the search for `:]` | 1 per 8 bytes searched, plus 1 |
+  | `simplify` | 1 per call, 2 plus 1 per subexpression for each capture, concatenation and alternation visited, 1 per subexpression of a repeat built, 2 per node built for a repeat or a unary operator |
+  | `compiler.compile` | 1 per node |
+  | `compiler.inst`, also for the later walks of the program by the `regexp` package | 8 per instruction |
+
+  `Regexp.String`, `Prog.String` and the alias tables that `unicodeTable` builds once are not charged. `Regexp.Equal`, `Regexp.Simplify` and `Compile` charge nothing. `appendRange`, `appendLiteral`, `appendFoldedRange`, the other `append` functions of classes, `cleanClass`, `cleanAlt`, `negateClass`, `mergeCharClass`, `matchRune`, `minFoldRune` and `repeatIsValid` take the meter as their last parameter, so `TestAppendRangeCollapse` in `parse_test.go` passes `nil`.
+- `meter_test.go` and `steptime_test.go` are new. `TestStepTime` fails when a pattern takes more than 100 ns per step, and with `JSONSCHEMA_STEP_COST=1` prints the time per step of each pattern.

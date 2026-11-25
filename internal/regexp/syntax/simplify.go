@@ -4,6 +4,8 @@
 
 package syntax
 
+import "github.com/santhosh-tekuri/jsonschema/v6/internal/steps"
+
 // Simplify returns a regexp equivalent to re but without counted repetitions
 // and with various other simplifications, such as rewriting /(?:a+)+/ to /a+/.
 // The resulting regexp will execute correctly but its string representation
@@ -12,15 +14,25 @@ package syntax
 // for /(x){1,2}/ is /(x)(x)?/ but both parentheses capture as $1.
 // The returned regexp may share structure with or be the original.
 func (re *Regexp) Simplify() *Regexp {
+	return simplify(re, nil)
+}
+
+// simplify is Simplify charging m: 1 per call, 2 plus 1 per subexpression
+// for each capture, concatenation and alternation it visits, 1 per
+// subexpression of a repeat it builds, 2 per Regexp it builds for a repeat
+// or a unary operator, and the memory it allocates.
+func simplify(re *Regexp, m *steps.Meter) *Regexp {
 	if re == nil {
 		return nil
 	}
+	m.Charge(1)
 	switch re.Op {
 	case OpCapture, OpConcat, OpAlternate:
 		// Simplify children, building new Regexp if children change.
+		m.Charge(int64(len(re.Sub)) + 2)
 		nre := re
 		for i, sub := range re.Sub {
-			nsub := sub.Simplify()
+			nsub := simplify(sub, m)
 			if nre == re && nsub != sub {
 				// Start a copy.
 				nre = new(Regexp)
@@ -35,38 +47,40 @@ func (re *Regexp) Simplify() *Regexp {
 		return nre
 
 	case OpStar, OpPlus, OpQuest:
-		sub := re.Sub[0].Simplify()
-		return simplify1(re.Op, re.Flags, sub, re)
+		sub := simplify(re.Sub[0], m)
+		return simplify1(re.Op, re.Flags, sub, re, m)
 
 	case OpRepeat:
 		// Special special case: x{0} matches the empty string
 		// and doesn't even need to consider x.
 		if re.Min == 0 && re.Max == 0 {
+			m.Charge(2)
 			return &Regexp{Op: OpEmptyMatch}
 		}
 
 		// The fun begins.
-		sub := re.Sub[0].Simplify()
+		sub := simplify(re.Sub[0], m)
 
 		// x{n,} means at least n matches of x.
 		if re.Max == -1 {
 			// Special case: x{0,} is x*.
 			if re.Min == 0 {
-				return simplify1(OpStar, re.Flags, sub, nil)
+				return simplify1(OpStar, re.Flags, sub, nil, m)
 			}
 
 			// Special case: x{1,} is x+.
 			if re.Min == 1 {
-				return simplify1(OpPlus, re.Flags, sub, nil)
+				return simplify1(OpPlus, re.Flags, sub, nil, m)
 			}
 
 			// General case: x{4,} is xxxx+.
+			m.Charge(int64(re.Min) + 2)
 			nre := &Regexp{Op: OpConcat}
 			nre.Sub = nre.Sub0[:0]
 			for i := 0; i < re.Min-1; i++ {
 				nre.Sub = append(nre.Sub, sub)
 			}
-			nre.Sub = append(nre.Sub, simplify1(OpPlus, re.Flags, sub, nil))
+			nre.Sub = append(nre.Sub, simplify1(OpPlus, re.Flags, sub, nil, m))
 			return nre
 		}
 
@@ -84,6 +98,7 @@ func (re *Regexp) Simplify() *Regexp {
 		// Build leading prefix: xx.
 		var prefix *Regexp
 		if re.Min > 0 {
+			m.Charge(int64(re.Min) + 2)
 			prefix = &Regexp{Op: OpConcat}
 			prefix.Sub = prefix.Sub0[:0]
 			for i := 0; i < re.Min; i++ {
@@ -93,11 +108,12 @@ func (re *Regexp) Simplify() *Regexp {
 
 		// Build and attach suffix: (x(x(x)?)?)?
 		if re.Max > re.Min {
-			suffix := simplify1(OpQuest, re.Flags, sub, nil)
+			suffix := simplify1(OpQuest, re.Flags, sub, nil, m)
 			for i := re.Min + 1; i < re.Max; i++ {
+				m.Charge(4)
 				nre2 := &Regexp{Op: OpConcat}
 				nre2.Sub = append(nre2.Sub0[:0], sub, suffix)
-				suffix = simplify1(OpQuest, re.Flags, nre2, nil)
+				suffix = simplify1(OpQuest, re.Flags, nre2, nil, m)
 			}
 			if prefix == nil {
 				return suffix
@@ -110,6 +126,7 @@ func (re *Regexp) Simplify() *Regexp {
 
 		// Some degenerate case like min > max or min < max < 0.
 		// Handle as impossible match.
+		m.Charge(2)
 		return &Regexp{Op: OpNoMatch}
 	}
 
@@ -131,7 +148,7 @@ func (re *Regexp) Simplify() *Regexp {
 // for other operators generates these unary expressions.
 // Letting them call simplify1 makes sure the expressions they
 // generate are simple.
-func simplify1(op Op, flags Flags, sub, re *Regexp) *Regexp {
+func simplify1(op Op, flags Flags, sub, re *Regexp, m *steps.Meter) *Regexp {
 	// Special case: repeat the empty string as much as
 	// you want, but it's still the empty string.
 	if sub.Op == OpEmptyMatch {
@@ -145,6 +162,7 @@ func simplify1(op Op, flags Flags, sub, re *Regexp) *Regexp {
 		return re
 	}
 
+	m.Charge(2)
 	re = &Regexp{Op: op, Flags: flags}
 	re.Sub = append(re.Sub0[:0], sub)
 	return re

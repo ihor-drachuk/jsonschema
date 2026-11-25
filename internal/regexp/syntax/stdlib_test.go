@@ -9,15 +9,28 @@ import (
 	"strings"
 	"testing"
 	"unicode"
+
+	"github.com/santhosh-tekuri/jsonschema/v6/internal/steps"
 )
+
+// fillPattern returns a pattern of at most 512 bytes: prefix, unit repeated
+// as often as it fits, and suffix.
+func fillPattern(prefix, unit, suffix string) string {
+	n := (512 - len(prefix) - len(suffix)) / len(unit)
+	return prefix + strings.Repeat(unit, n) + suffix
+}
+
+// nestPattern returns a pattern of at most 512 bytes: prefix, then open
+// nested in itself as often as it fits.
+func nestPattern(prefix, open string) string {
+	n := (512 - len(prefix)) / (len(open) + 1)
+	return prefix + strings.Repeat(open, n) + strings.Repeat(")", n)
+}
 
 // hostilePatterns are patterns of at most 512 bytes that cost much to parse,
 // simplify or compile.
 func hostilePatterns() []string {
-	fill := func(prefix, unit, suffix string) string {
-		n := (512 - len(prefix) - len(suffix)) / len(unit)
-		return prefix + strings.Repeat(unit, n) + suffix
-	}
+	fill := fillPattern
 	return []string{
 		fill("(?i)[", "B-\U0001E942", "]"),
 		fill("(?i)", "[B-\U0001E942]", ""),
@@ -38,10 +51,10 @@ func hostilePatterns() []string {
 		fill("", "a|", "b"),
 		fill("", "ab|", "ac"),
 		fill("", "[ab]", "x|") + fill("", "[ab]", "y"),
-		fill("[", "[:", "]"),
+		fill("[", "[:a", "]"),
 		fill("[", "[:alpha:]", "]"),
-		fill("", "(?:a.", "") + strings.Repeat(")", 100),
-		fill("a", "(?:b", "") + strings.Repeat(")", 100),
+		nestPattern("", "(?:a."),
+		nestPattern("a", "(?:b"),
 		fill("x(?:", "a", "){1000}"),
 		fill("", "a{2,1000}", ""),
 	}
@@ -109,16 +122,18 @@ func differentialCorpus(t *testing.T) []string {
 var differentialFlags = []Flags{Perl, POSIX, Perl | FoldCase, Literal, MatchNL | PerlX | UnicodeGroups}
 
 // TestStdlibDifferential checks that the copy parses, simplifies and compiles
-// as the standard library does, except that it rejects a program above the
-// limit of Go, which the standard library can accept.
+// as the standard library does, with a meter or without, except that it
+// rejects a program above the limit of Go, which the standard library can accept.
 func TestStdlibDifferential(t *testing.T) {
-	for _, pattern := range differentialCorpus(t) {
-		for _, flags := range differentialFlags {
-			compareWithStdlib(t, pattern, flags, Budget{})
+	for _, b := range []Budget{{}, {Meter: steps.New(1 << 62)}} {
+		for _, pattern := range differentialCorpus(t) {
+			for _, flags := range differentialFlags {
+				compareWithStdlib(t, pattern, flags, b)
+			}
 		}
-	}
-	for _, pattern := range hostilePatterns() {
-		compareWithStdlib(t, pattern, Perl, Budget{})
+		for _, pattern := range hostilePatterns() {
+			compareWithStdlib(t, pattern, Perl, b)
+		}
 	}
 }
 
@@ -150,12 +165,7 @@ func compareWithStdlib(t *testing.T, pattern string, flags Flags, b Budget) {
 	}
 	// the program shows what Simplify returned: the String of a simplified
 	// (?i)(?:\pL…){100} takes 30 s
-	gotProg, err := Compile(got.Simplify())
-	if err != nil {
-		t.Errorf("Compile of %q, %#x: %v", pattern, flags, err)
-		return
-	}
-	if !sameProg(gotProg, wantProg) {
+	if !sameProg(b.Compile(b.Simplify(got)), wantProg) {
 		t.Errorf("Compile of %q, %#x differs from the standard library", pattern, flags)
 	}
 }

@@ -4,7 +4,11 @@
 
 package syntax
 
-import "unicode"
+import (
+	"unicode"
+
+	"github.com/santhosh-tekuri/jsonschema/v6/internal/steps"
+)
 
 // A patchList is a list of instruction pointers that need to be filled in (patched).
 // Because the pointers haven't been filled in yet, we can reuse their storage
@@ -63,18 +67,23 @@ type frag struct {
 }
 
 type compiler struct {
-	p *Prog
+	p     *Prog
+	meter *steps.Meter // charged per instruction and per node; nil: no budget
 }
 
 // Compile compiles the regexp into a program to be executed.
 // The regexp should have been simplified already (returned from re.Simplify).
 func Compile(re *Regexp) (*Prog, error) {
-	var c compiler
+	return compile(re, nil), nil
+}
+
+func compile(re *Regexp, meter *steps.Meter) *Prog {
+	c := compiler{meter: meter}
 	c.init()
 	f := c.compile(re)
 	f.out.patch(c.p, c.inst(InstMatch).i)
 	c.p.Start = int(f.i)
-	return c.p, nil
+	return c.p
 }
 
 func (c *compiler) init() {
@@ -87,6 +96,7 @@ var anyRuneNotNL = []rune{0, '\n' - 1, '\n' + 1, unicode.MaxRune}
 var anyRune = []rune{0, unicode.MaxRune}
 
 func (c *compiler) compile(re *Regexp) frag {
+	c.meter.Charge(1)
 	switch re.Op {
 	case OpNoMatch:
 		return c.fail()
@@ -160,6 +170,9 @@ func (c *compiler) compile(re *Regexp) frag {
 
 func (c *compiler) inst(op InstOp) frag {
 	// TODO: impose length limit
+	// 8 steps pay for the patch lists and for the walks of the program by the
+	// regexp package, measured at 53-86 ns per instruction with the growth of Inst.
+	c.meter.Charge(8)
 	f := frag{i: uint32(len(c.p.Inst)), nullable: true}
 	c.p.Inst = append(c.p.Inst, Inst{Op: op})
 	return f
