@@ -1,9 +1,10 @@
 package regexp
 
 import (
-	"regexp/syntax"
 	"runtime"
 	"testing"
+
+	"github.com/santhosh-tekuri/jsonschema/v6/internal/regexp/syntax"
 )
 
 // programBytes is the memory that a caller can compute for a pattern from

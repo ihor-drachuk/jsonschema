@@ -68,13 +68,14 @@ import (
 	"bytes"
 	"io"
 	"iter"
-	"regexp/syntax"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/santhosh-tekuri/jsonschema/v6/internal/regexp/syntax"
 )
 
 // Regexp is the representation of a compiled regular expression.

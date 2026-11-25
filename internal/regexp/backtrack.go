@@ -15,9 +15,9 @@
 package regexp
 
 import (
-	"regexp/syntax"
 	"sync"
 
+	"github.com/santhosh-tekuri/jsonschema/v6/internal/regexp/syntax"
 	"github.com/santhosh-tekuri/jsonschema/v6/internal/steps"
 )
 

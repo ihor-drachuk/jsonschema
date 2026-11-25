@@ -6,8 +6,8 @@ package regexp
 
 import (
 	"io"
-	"regexp/syntax"
 
+	"github.com/santhosh-tekuri/jsonschema/v6/internal/regexp/syntax"
 	"github.com/santhosh-tekuri/jsonschema/v6/internal/steps"
 )
 

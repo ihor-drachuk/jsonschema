@@ -7,11 +7,12 @@ package regexp
 import (
 	"bytes"
 	"reflect"
-	"regexp/syntax"
 	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/santhosh-tekuri/jsonschema/v6/internal/regexp/syntax"
 )
 
 var goodRe = []string{
