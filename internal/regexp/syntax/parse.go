@@ -1922,8 +1922,18 @@ func (p *parser) parseClass(s string) (rest string, err error) {
 	}
 
 	class := re.Rune
+	cleaned := 0  // len(class) after it was last cleaned
 	first := true // ] and - are okay as first char in class
 	for t == "" || t[0] != ']' || first {
+		// We clean the class while it grows, otherwise [\pL\pL…] keeps 1292 runes
+		// per \pL until the end of the class, ~110 MB for 64 KiB, and allocates
+		// several times more. A cleaned class is the same set, so the result does
+		// not change.
+		if len(class) > 2*cleaned+1024 {
+			re.Rune = class
+			class = cleanClass(&re.Rune, p.meter)
+			cleaned = len(class)
+		}
 		// POSIX: - is only okay unescaped as first or last in class.
 		// Perl: - is okay anywhere.
 		if t != "" && t[0] == '-' && p.flags&PerlX == 0 && !first && (len(t) == 1 || t[1] != ']') {
